@@ -17,26 +17,39 @@ SOURCE_ORDER = [
 ]
 
 
+# 7×24 仅保留最近若干条（控制 prompt 体量，避免 Agnes 超时）
+MAX_7X24_FOR_DEDUP = 250
+MAX_LINE_LEN = 160
+MAX_BLOCK_CHARS = 32000  # 单源文本最大字符，超出截断
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "…(截断)"
+
+
 def _build_source_blocks(fetch_result: dict) -> str:
     blocks = []
     if fetch_result.get("eastmoney"):
-        blocks.append(f"【信源: 东方财富财经早餐】\n{fetch_result['eastmoney']}")
+        blocks.append("【信源: 东方财富财经早餐】\n" + _truncate(fetch_result["eastmoney"], MAX_BLOCK_CHARS))
     if fetch_result.get("cls"):
-        blocks.append(f"【信源: 财联社早报】\n{fetch_result['cls']}")
+        blocks.append("【信源: 财联社早报】\n" + _truncate(fetch_result["cls"], MAX_BLOCK_CHARS))
     if fetch_result.get("yicai"):
-        blocks.append(f"【信源: 第一财经盘前必读】\n{fetch_result['yicai']}")
+        blocks.append("【信源: 第一财经盘前必读】\n" + _truncate(fetch_result["yicai"], MAX_BLOCK_CHARS))
     if fetch_result.get("ths_zaopan"):
-        blocks.append(f"【信源: 同花顺早盘】\n{fetch_result['ths_zaopan']}")
+        blocks.append("【信源: 同花顺早盘】\n" + _truncate(fetch_result["ths_zaopan"], MAX_BLOCK_CHARS))
     items_7x24 = fetch_result.get("ths_7x24") or []
     if items_7x24:
+        # 取最近 N 条（列表通常按时间倒序）
+        items_7x24 = items_7x24[:MAX_7X24_FOR_DEDUP]
         lines = []
         for it in items_7x24:
             stock = ",".join(s.get("name", "") for s in it.get("stock", []) if s.get("name"))
             line = f"- {it.get('title','')}；{it.get('digest','')}"
             if stock:
                 line += f"（相关个股：{stock}）"
-            lines.append(line)
-        blocks.append(f"【信源: 同花顺7×24】\n" + "\n".join(lines))
+            lines.append(_truncate(line, MAX_LINE_LEN))
+        blocks.append("【信源: 同花顺7×24】\n" + "\n".join(lines))
     return "\n\n".join(blocks)
 
 
@@ -52,12 +65,13 @@ def _fallback(fetch_result: dict) -> list:
     for src, txt in mapping:
         if txt:
             events.append({"source": src, "title": src, "summary": "", "detail": txt[:6000]})
-    for it in fetch_result.get("ths_7x24") or []:
+    for it in (fetch_result.get("ths_7x24") or [])[:MAX_7X24_FOR_DEDUP]:
+        digest = it.get("digest", "")
         events.append({
             "source": "同花顺7×24",
             "title": it.get("title", ""),
-            "summary": it.get("digest", ""),
-            "detail": it.get("digest", ""),
+            "summary": _truncate(digest, MAX_LINE_LEN),
+            "detail": _truncate(digest, MAX_BLOCK_CHARS),
         })
     return events
 
@@ -82,7 +96,7 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
     ]
 
     try:
-        events = agnes.agnes_chat_json(messages, max_tokens=12000, retries=3)
+        events = agnes.agnes_chat_json(messages, max_tokens=6000, retries=3)
         if not isinstance(events, list) or not events:
             raise ValueError("Agnes 返回空或非列表")
         # 规范化

@@ -10,7 +10,7 @@ def _env(name: str, default: str = "") -> str:
 AGNES_API_KEY = _env("AGNES_API_KEY")
 AGNES_BASE_URL = _env("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
 AGNES_MODEL = _env("AGNES_MODEL", "agnes-2.5-flash")
-AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "120"))
+AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "180"))
 
 # ---------- Cloudflare R2 ----------
 R2_ACCOUNT_ID = _env("R2_ACCOUNT_ID")

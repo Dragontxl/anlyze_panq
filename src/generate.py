@@ -12,6 +12,8 @@ def _read_template() -> str:
 
 
 def _build_news_text(events: list) -> str:
+    # 控制 token 体量：最多取前 200 条（已按信源优先级排序）
+    events = events[:200]
     lines = []
     for i, e in enumerate(events, 1):
         detail = (e.get("detail") or e.get("summary") or "")[:1500]
@@ -58,7 +60,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
-    text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=16000, retries=3)
+    text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=8000, retries=3)
 
     out_path = os.path.join(out_dir, f"{date8}_analyz_panq.txt")
     with open(out_path, "w", encoding="utf-8") as f:
