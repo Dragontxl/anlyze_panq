@@ -84,21 +84,22 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
         "你是财经新闻编辑。下面是一组来自多个信源的盘前资讯，每个信源用【信源: xxx】标注，"
         "信源优先级为：东方财富财经早餐 > 财联社早报 > 第一财经盘前必读 > 同花顺早盘 > 同花顺7×24。\n\n"
         "请进行事件级去重：若多条内容描述的是同一件事（信源不同、表述不同但指向同一事件），"
-        "只保留「首个信源」（即优先级最高、最先出现的那个信源）的版本，其余丢弃。\n"
-        "输出去重后的有序事件列表，严格使用如下 JSON 格式，不要输出任何多余文字：\n"
-        '[{"source":"首个信源名","title":"事件标题","summary":"一句话摘要","detail":"保留该信源原文或精简正文"}]\n\n'
+        "只保留「首个信源」（即在报道了该事件的信源中优先级最高的那个信源）的版本，其余丢弃。\n"
+        "输出去重后的有序事件列表，使用如下 JSON 数组格式（可用 ```json 代码块包裹，也可以直接输出数组）：\n"
+        '[{"source":"首个信源名","title":"事件标题","summary":"一句话摘要","detail":"保留该信源原文或精简正文"}]\n'
+        "若素材中没有任何有效资讯，请直接输出空数组 []。\n\n"
         "素材如下：\n" + source_blocks
     )
 
     messages = [
-        {"role": "system", "content": "你擅长财经新闻的事件级去重与摘要，只输出要求的 JSON。"},
+        {"role": "system", "content": "你擅长财经新闻的事件级去重与摘要，请输出符合要求的 JSON 数组。"},
         {"role": "user", "content": prompt},
     ]
 
     try:
-        events = agnes.agnes_chat_json(messages, max_tokens=6000, retries=3)
-        if not isinstance(events, list) or not events:
-            raise ValueError("Agnes 返回空或非列表")
+        events = agnes.agnes_chat_json(messages, max_tokens=8000, retries=3)
+        if not isinstance(events, list):
+            raise ValueError("Agnes 返回非列表")
         # 规范化
         norm = []
         for e in events:

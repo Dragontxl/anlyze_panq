@@ -38,7 +38,7 @@ def agnes_chat(
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
             if not content or not content.strip():
-                print(f"[AGNES] 警告: 返回内容为空 (attempt {attempt})")
+                raise RuntimeError(f"返回内容为空 (HTTP {resp.status_code})")
             return content
         except Exception as e:  # noqa: BLE001
             last_err = e
