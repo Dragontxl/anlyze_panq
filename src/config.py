@@ -24,7 +24,7 @@ BOARDSTIDUI_PREFIX = "boardstidui/"
 PQIAN_PREFIX = "pqian/"
 BOARDS_MERGE_COUNT = int(_env("BOARDS_MERGE_COUNT", "20"))
 # 每个板块取跨交易日出现频次最高的活跃股上限（不足则取实际数量）
-BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "10"))
+BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "7"))
 
 # ---------- 邮件告警 ----------
 ALERT_SMTP_HOST = _env("ALERT_SMTP_HOST", "smtp.163.com")
