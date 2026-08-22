@@ -1,0 +1,105 @@
+"""跨源新闻去重：将多源资讯交由 Agnes 做事件级聚类，仅保留首个信源。"""
+import json
+import os
+import re
+
+import agnes
+import alert
+import date_utils
+
+# 信源优先级（越小越优先，作为「首个信源」判定依据）
+SOURCE_ORDER = [
+    "东方财富财经早餐",
+    "财联社早报",
+    "第一财经盘前必读",
+    "同花顺早盘",
+    "同花顺7×24",
+]
+
+
+def _build_source_blocks(fetch_result: dict) -> str:
+    blocks = []
+    if fetch_result.get("eastmoney"):
+        blocks.append(f"【信源: 东方财富财经早餐】\n{fetch_result['eastmoney']}")
+    if fetch_result.get("cls"):
+        blocks.append(f"【信源: 财联社早报】\n{fetch_result['cls']}")
+    if fetch_result.get("yicai"):
+        blocks.append(f"【信源: 第一财经盘前必读】\n{fetch_result['yicai']}")
+    if fetch_result.get("ths_zaopan"):
+        blocks.append(f"【信源: 同花顺早盘】\n{fetch_result['ths_zaopan']}")
+    items_7x24 = fetch_result.get("ths_7x24") or []
+    if items_7x24:
+        lines = []
+        for it in items_7x24:
+            stock = ",".join(s.get("name", "") for s in it.get("stock", []) if s.get("name"))
+            line = f"- {it.get('title','')}；{it.get('digest','')}"
+            if stock:
+                line += f"（相关个股：{stock}）"
+            lines.append(line)
+        blocks.append(f"【信源: 同花顺7×24】\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _fallback(fetch_result: dict) -> list:
+    """Agnes 不可用时的启发式降级：按信源逐个保留（不做跨源去重）。"""
+    events = []
+    mapping = [
+        ("东方财富财经早餐", fetch_result.get("eastmoney")),
+        ("财联社早报", fetch_result.get("cls")),
+        ("第一财经盘前必读", fetch_result.get("yicai")),
+        ("同花顺早盘", fetch_result.get("ths_zaopan")),
+    ]
+    for src, txt in mapping:
+        if txt:
+            events.append({"source": src, "title": src, "summary": "", "detail": txt[:6000]})
+    for it in fetch_result.get("ths_7x24") or []:
+        events.append({
+            "source": "同花顺7×24",
+            "title": it.get("title", ""),
+            "summary": it.get("digest", ""),
+            "detail": it.get("digest", ""),
+        })
+    return events
+
+
+def run(fetch_result: dict, date8: str, out_dir: str) -> list:
+    os.makedirs(out_dir, exist_ok=True)
+    source_blocks = _build_source_blocks(fetch_result)
+
+    prompt = (
+        "你是财经新闻编辑。下面是一组来自多个信源的盘前资讯，每个信源用【信源: xxx】标注，"
+        "信源优先级为：东方财富财经早餐 > 财联社早报 > 第一财经盘前必读 > 同花顺早盘 > 同花顺7×24。\n\n"
+        "请进行事件级去重：若多条内容描述的是同一件事（信源不同、表述不同但指向同一事件），"
+        "只保留「首个信源」（即优先级最高、最先出现的那个信源）的版本，其余丢弃。\n"
+        "输出去重后的有序事件列表，严格使用如下 JSON 格式，不要输出任何多余文字：\n"
+        '[{"source":"首个信源名","title":"事件标题","summary":"一句话摘要","detail":"保留该信源原文或精简正文"}]\n\n'
+        "素材如下：\n" + source_blocks
+    )
+
+    messages = [
+        {"role": "system", "content": "你擅长财经新闻的事件级去重与摘要，只输出要求的 JSON。"},
+        {"role": "user", "content": prompt},
+    ]
+
+    try:
+        events = agnes.agnes_chat_json(messages, max_tokens=12000, retries=3)
+        if not isinstance(events, list) or not events:
+            raise ValueError("Agnes 返回空或非列表")
+        # 规范化
+        norm = []
+        for e in events:
+            norm.append({
+                "source": e.get("source", ""),
+                "title": e.get("title", ""),
+                "summary": e.get("summary", ""),
+                "detail": e.get("detail", ""),
+            })
+        print(f"[DEDUP] Agnes 去重完成，事件数: {len(norm)}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[DEDUP] Agnes 去重失败，启用启发式降级: {e}")
+        norm = _fallback(fetch_result)
+
+    with open(os.path.join(out_dir, "news_dedup.json"), "w", encoding="utf-8") as f:
+        json.dump(norm, f, ensure_ascii=False, indent=2)
+
+    return norm

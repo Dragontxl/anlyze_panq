@@ -1,0 +1,44 @@
+"""配置与常量：全部凭据经环境变量（GitHub Secrets）注入，禁止硬编码。"""
+import os
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+# ---------- Agnes AI ----------
+AGNES_API_KEY = _env("AGNES_API_KEY")
+AGNES_BASE_URL = _env("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
+AGNES_MODEL = _env("AGNES_MODEL", "agnes-2.5-flash")
+AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "120"))
+
+# ---------- Cloudflare R2 ----------
+R2_ACCOUNT_ID = _env("R2_ACCOUNT_ID")
+R2_ACCESS_KEY_ID = _env("R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = _env("R2_SECRET_ACCESS_KEY")
+R2_BUCKET_NAME = _env("R2_BUCKET_NAME", "ashare")
+R2_ENDPOINT_URL = f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+# R2 路径前缀
+BOARDSTIDUI_PREFIX = "boardstidui/"
+PQIAN_PREFIX = "pqian/"
+BOARDS_MERGE_COUNT = int(_env("BOARDS_MERGE_COUNT", "20"))
+
+# ---------- 邮件告警 ----------
+ALERT_SMTP_HOST = _env("ALERT_SMTP_HOST", "smtp.163.com")
+ALERT_SMTP_PORT = int(_env("ALERT_SMTP_PORT", "465"))
+ALERT_SMTP_USER = _env("ALERT_SMTP_USER", "REDACTED")
+ALERT_SMTP_PASS = _env("ALERT_SMTP_PASS")
+ALERT_TO = _env("ALERT_TO", "REDACTED")
+
+# 同花顺 7×24 快讯接口
+THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
+THS_7X24_PAGE_SIZE = 400
+THS_7X24_MAX_PAGES = int(_env("THS_7X24_MAX_PAGES", "5"))
+
+# 本地模板路径（相对于仓库根）
+TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
+EXAMPLE_TEMPLATE = os.path.join(TEMPLATE_DIR, "example_panq.txt")
+
+# 项目根（用于本地落盘调试）
+WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

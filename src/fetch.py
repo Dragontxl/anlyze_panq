@@ -1,0 +1,246 @@
+"""多源财经资讯抓取：东方财富早餐 / 财联社早报 / 第一财经盘前必读 / 同花顺早盘 / 同花顺7×24。"""
+import json
+import os
+import re
+import time
+
+import requests
+from bs4 import BeautifulSoup
+
+try:
+    import trafilatura
+except Exception:  # noqa: BLE001
+    trafilatura = None
+
+import config
+import date_utils
+import alert
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9",
+}
+
+THS_HEADERS = dict(HEADERS)
+THS_HEADERS.update({
+    "Accept": "*/*",
+    "Referer": "https://news.10jqka.com.cn/realtimenews.html",
+    "X-Requested-With": "XMLHttpRequest",
+    "Host": "news.10jqka.com.cn",
+})
+# 参考 Go 版同花顺 cookie（如失效需替换）
+THS_COOKIE = (
+    "_ga=GA1.1.1883804217.1713613833; "
+    "Hm_lvt_69929b9dce4c22a060bd22d703b2a280=1771148447; "
+    "v=A_pU3fQfR-y1N8uAoteMNRctSysYq36N8C_yKQTzpg1Y95Sf7DvOlcC_QjHX"
+)
+
+
+def _get(url: str, headers=None, params=None, retries=3, timeout=15) -> requests.Response:
+    headers = headers or HEADERS
+    last = None
+    for i in range(1, retries + 1):
+        try:
+            r = requests.get(url, headers=headers, params=params, timeout=timeout)
+            return r
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(2 * i)
+    raise RuntimeError(f"请求失败 {url}: {last}")
+
+
+def extract_article(url: str) -> str:
+    """抽取网页正文，优先 trafilatura，回退 BeautifulSoup。"""
+    try:
+        html = _get(url).text
+    except Exception as e:  # noqa: BLE001
+        return f"[抓取失败] {e}"
+
+    text = ""
+    if trafilatura is not None:
+        try:
+            text = trafilatura.extract(html, include_comments=False) or ""
+        except Exception:  # noqa: BLE001
+            text = ""
+    if len(text) < 200:
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                tag.decompose()
+            article = soup.find("article")
+            nodes = article.find_all("p") if article else soup.find_all("p")
+            text = "\n".join(p.get_text(strip=True) for p in nodes if p.get_text(strip=True))
+        except Exception:  # noqa: BLE001
+            text = ""
+    return text.strip()
+
+
+def _find_first_link_with_keyword(url: str, keyword: str):
+    """在列表页中找首个标题含 keyword 的 <a>，返回 (title, href)。"""
+    html = _get(url).text
+    soup = BeautifulSoup(html, "html.parser")
+    for a in soup.find_all("a"):
+        txt = a.get_text(strip=True)
+        if keyword in txt and a.get("href"):
+            href = a["href"]
+            if href.startswith("//"):
+                href = "https:" + href
+            elif href.startswith("/"):
+                from urllib.parse import urljoin
+                href = urljoin(url, href)
+            return txt, href
+    return None
+
+
+def find_eastmoney_breakfast(cn_date: str):
+    """东方财富财经早餐存在性校验 + 定位正文链接。"""
+    url = "https://finance.eastmoney.com/a/ccjdd"
+    html = _get(url).text
+    soup = BeautifulSoup(html, "html.parser")
+    target = f"东方财富财经早餐 {cn_date}"
+    for a in soup.find_all("a"):
+        txt = a.get_text(strip=True)
+        if target in txt and a.get("href"):
+            href = a["href"]
+            if href.startswith("//"):
+                href = "https:" + href
+            elif href.startswith("/"):
+                from urllib.parse import urljoin
+                href = urljoin(url, href)
+            return txt, href
+    return None
+
+
+def fetch_eastmoney(cn_date: str):
+    """返回 (标题, 正文)；不存在返回 (None, None)。"""
+    found = find_eastmoney_breakfast(cn_date)
+    if not found:
+        return None, None
+    title, url = found
+    return title, extract_article(url)
+
+
+def fetch_cls():
+    url = "https://www.cls.cn/subject/1151"
+    found = _find_first_link_with_keyword(url, "【早报】")
+    if not found:
+        return None
+    title, link = found
+    return extract_article(link)
+
+
+def fetch_yicai():
+    url = "https://www.yicai.com/news/"
+    found = _find_first_link_with_keyword(url, "盘前必读")
+    if not found:
+        return None
+    title, link = found
+    return extract_article(link)
+
+
+def fetch_ths_zaopan():
+    url = "https://stock.10jqka.com.cn/zaopan/"
+    return extract_article(url)
+
+
+def fetch_ths_7x24(start_ts: int) -> list:
+    """抓取当日 00:00 起同花顺7×24快讯；失败则邮件告警并返回空列表。"""
+    items = []
+    try:
+        for page in range(1, config.THS_7X24_MAX_PAGES + 1):
+            params = {
+                "page": page,
+                "tag": "",
+                "track": "website",
+                "pagesize": config.THS_7X24_PAGE_SIZE,
+            }
+            r = _get(config.THS_7X24_URL, headers=THS_HEADERS, params=params, timeout=15)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            data = r.json()
+            if data.get("code") != "200":
+                raise RuntimeError(f"接口返回 code={data.get('code')} msg={data.get('msg')}")
+            lst = data.get("data", {}).get("list", [])
+            if not lst:
+                break
+            stop = False
+            for it in lst:
+                try:
+                    ctime = int(it.get("ctime", "0"))
+                except Exception:  # noqa: BLE001
+                    ctime = 0
+                if ctime < start_ts:
+                    stop = True
+                    break
+                items.append({
+                    "title": it.get("title", ""),
+                    "ctime": ctime,
+                    "digest": it.get("digest", ""),
+                    "url": it.get("url", ""),
+                    "stock": it.get("stock", []),
+                })
+            if stop:
+                break
+            time.sleep(1)
+    except Exception as e:  # noqa: BLE001
+        # 失效告警（不在纪要标注）
+        alert.send_source_alert("同花顺7×24", str(e), date_utils.date8())
+        return []
+    return items
+
+
+def run(date8: str, cn_date: str, raw_dir: str) -> dict:
+    """执行全部抓取，原始内容落盘 raw_dir，返回各源文本/数据。"""
+    os.makedirs(raw_dir, exist_ok=True)
+    result = {}
+
+    # 1) 东方财富财经早餐（兼作交易日判定）
+    title, text = fetch_eastmoney(cn_date)
+    if title is None:
+        return {"breakfast_found": False}
+    result["breakfast_found"] = True
+    result["eastmoney"] = text or ""
+    with open(os.path.join(raw_dir, "eastmoney.txt"), "w", encoding="utf-8") as f:
+        f.write(f"# {title}\n\n{text}")
+
+    # 2) 财联社【早报】
+    try:
+        cls = fetch_cls()
+        result["cls"] = cls or ""
+        with open(os.path.join(raw_dir, "cls.txt"), "w", encoding="utf-8") as f:
+            f.write(cls or "")
+    except Exception as e:  # noqa: BLE001
+        alert.send_source_alert("财联社早报", str(e), date8)
+        result["cls"] = ""
+
+    # 3) 第一财经盘前必读
+    try:
+        yicai = fetch_yicai()
+        result["yicai"] = yicai or ""
+        with open(os.path.join(raw_dir, "yicai.txt"), "w", encoding="utf-8") as f:
+            f.write(yicai or "")
+    except Exception as e:  # noqa: BLE001
+        alert.send_source_alert("第一财经盘前必读", str(e), date8)
+        result["yicai"] = ""
+
+    # 4) 同花顺早盘
+    try:
+        zaopan = fetch_ths_zaopan()
+        result["ths_zaopan"] = zaopan or ""
+        with open(os.path.join(raw_dir, "ths_zaopan.txt"), "w", encoding="utf-8") as f:
+            f.write(zaopan or "")
+    except Exception as e:  # noqa: BLE001
+        alert.send_source_alert("同花顺早盘", str(e), date8)
+        result["ths_zaopan"] = ""
+
+    # 5) 同花顺 7×24（当日 00:00 起）
+    start_ts = date_utils.today_start_ts()
+    ths_7x24 = fetch_ths_7x24(start_ts)
+    result["ths_7x24"] = ths_7x24
+    with open(os.path.join(raw_dir, "ths_7x24.json"), "w", encoding="utf-8") as f:
+        json.dump(ths_7x24, f, ensure_ascii=False, indent=2)
+
+    return result

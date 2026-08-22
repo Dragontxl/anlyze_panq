@@ -1,0 +1,7 @@
+# 本地运行生成的产物（不改上传 R2 的副本）
+pqian/
+boardstidui/
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,43 @@
+"""Cloudflare R2 客户端（boto3 / S3 兼容，path-style）。"""
+import boto3
+from botocore.config import Config
+
+import config
+
+
+def get_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=config.R2_ENDPOINT_URL,
+        aws_access_key_id=config.R2_ACCESS_KEY_ID,
+        aws_secret_access_key=config.R2_SECRET_ACCESS_KEY,
+        region_name="auto",
+        config=Config(signature_version="s3v4", retries={"max_attempts": 3}),
+    )
+
+
+def upload_file(local_path: str, key: str) -> None:
+    """上传本地文件到 R2 指定 key。"""
+    client = get_client()
+    client.upload_file(local_path, config.R2_BUCKET_NAME, key)
+    print(f"[R2] 上传成功: {key}")
+
+
+def download_file(key: str, local_path: str) -> None:
+    """从 R2 下载 key 到本地。"""
+    import os
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    client = get_client()
+    client.download_file(config.R2_BUCKET_NAME, key, local_path)
+    print(f"[R2] 下载成功: {key} -> {local_path}")
+
+
+def list_objects(prefix: str) -> list:
+    """列举指定前缀下的对象 key 列表。"""
+    client = get_client()
+    keys = []
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=config.R2_BUCKET_NAME, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            keys.append(obj["Key"])
+    return keys
