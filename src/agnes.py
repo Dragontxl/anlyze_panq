@@ -54,19 +54,28 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
 
 
 def _extract_json(text: str):
-    """从模型输出中提取 JSON（兼容 ```json 代码块或裸 JSON）。"""
-    text = text.strip()
+    """从模型输出中提取 JSON（兼容 ```json 代码块、裸 JSON 及尾部附带说明文字）。
+
+    使用 JSONDecoder.raw_decode 解析首个 JSON 值并忽略其后多余内容，
+    避免模型在 JSON 后追加说明导致 json.loads 报 "Extra data"。
+    """
+    text = (text or "").strip()
+    # 去掉 ```json ... ``` 代码围栏
     if text.startswith("```"):
-        # 去掉 ```json ... ```
-        text = text.split("```", 2)[1]
-        if text.lower().startswith("json"):
-            text = text[4:]
-    start = text.find("[")
-    end = text.rfind("]")
-    if start != -1 and end != -1:
-        frag = text[start : end + 1]
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        frag = text[start : end + 1] if start != -1 and end != -1 else text
-    return json.loads(frag)
+        parts = text.split("```")
+        if len(parts) >= 2:
+            text = parts[1]
+            if text.lower().lstrip().startswith("json"):
+                text = text.lstrip()[4:]
+            text = text.strip()
+    # 找到首个 JSON 起始符
+    start = -1
+    for i, ch in enumerate(text):
+        if ch in "[{":
+            start = i
+            break
+    if start == -1:
+        raise ValueError("模型输出中未找到 JSON 数组/对象")
+    decoder = json.JSONDecoder()
+    obj, _ = decoder.raw_decode(text[start:])
+    return obj
