@@ -192,19 +192,27 @@ def fetch_ths_7x24(start_ts: int) -> list:
     return items
 
 
-def run(date8: str, cn_date: str, raw_dir: str) -> dict:
-    """执行全部抓取，原始内容落盘 raw_dir，返回各源文本/数据。"""
+def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
+    """执行全部抓取，原始内容落盘 raw_dir，返回各源文本/数据。
+
+    force=True 时，即便未找到东方财富早餐（非交易日）也强制抓取其余源，
+    用于本地/手动调试完整流水线。
+    """
     os.makedirs(raw_dir, exist_ok=True)
     result = {}
 
     # 1) 东方财富财经早餐（兼作交易日判定）
     title, text = fetch_eastmoney(cn_date)
-    if title is None:
-        return {"breakfast_found": False}
-    result["breakfast_found"] = True
-    result["eastmoney"] = text or ""
-    with open(os.path.join(raw_dir, "eastmoney.txt"), "w", encoding="utf-8") as f:
-        f.write(f"# {title}\n\n{text}")
+    result["breakfast_found"] = title is not None
+    if title is not None:
+        result["eastmoney"] = text or ""
+        with open(os.path.join(raw_dir, "eastmoney.txt"), "w", encoding="utf-8") as f:
+            f.write(f"# {title}\n\n{text}")
+    else:
+        print("[FETCH] 未找到东方财富财经早餐（非交易日或尚未发布）。")
+        if not force:
+            print("[FETCH] 非 FORCE_RUN，跳过其余源抓取。")
+            return result
 
     # 2) 财联社【早报】
     try:

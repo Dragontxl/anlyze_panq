@@ -30,9 +30,16 @@ def agnes_chat(
     for attempt in range(1, retries + 1):
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=config.AGNES_TIMEOUT)
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                body = resp.text[:800]
+                raise RuntimeError(
+                    f"HTTP {resp.status_code} {resp.reason}: {body}"
+                )
             data = resp.json()
-            return data["choices"][0]["message"]["content"]
+            content = data["choices"][0]["message"]["content"]
+            if not content or not content.strip():
+                print(f"[AGNES] 警告: 返回内容为空 (attempt {attempt})")
+            return content
         except Exception as e:  # noqa: BLE001
             last_err = e
             print(f"[AGNES] 调用失败(第{attempt}次): {e}")

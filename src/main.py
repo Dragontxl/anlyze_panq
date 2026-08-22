@@ -37,7 +37,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
-    fetch_result = fetch.run(date8_val, cn_date_val, raw_dir)
+    fetch_result = fetch.run(date8_val, cn_date_val, raw_dir, force=config.FORCE_RUN)
     if not fetch_result.get("breakfast_found"):
         if config.FORCE_RUN:
             print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，但 FORCE_RUN 已启用，强制继续全流程。")
