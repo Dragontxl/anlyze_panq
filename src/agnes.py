@@ -48,9 +48,25 @@ def agnes_chat(
 
 
 def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) -> object:
-    """调用 Agnes 并尽量解析为 JSON 对象；失败抛异常由调用方降级。"""
+    """调用 Agnes 并尽量解析为 JSON 对象；失败抛异常由调用方降级。
+
+    若首次输出不是合法 JSON，会让模型做「自我修复」：把错误原文退回，
+    仅要求返回修正后的合法 JSON，再解析一次，提升结构化场景的鲁棒性。
+    """
     text = agnes_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries)
-    return _extract_json(text)
+    try:
+        return _extract_json(text)
+    except Exception as first_err:  # noqa: BLE001
+        print(f"[AGNES] JSON 解析失败，尝试自我修复: {first_err}")
+        repair_msgs = [
+            {"role": "system", "content": "你是 JSON 修复器，只输出修正后的合法 JSON，不要任何额外说明。"},
+            {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
+        ]
+        try:
+            fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2)
+            return _extract_json(fixed)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Agnes JSON 解析/修复失败: {e}")
 
 
 def _extract_json(text: str):
