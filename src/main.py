@@ -39,8 +39,11 @@ def main():
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
     fetch_result = fetch.run(date8_val, cn_date_val, raw_dir)
     if not fetch_result.get("breakfast_found"):
-        print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，判定为非交易日，正常退出。")
-        return 0
+        if config.FORCE_RUN:
+            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，但 FORCE_RUN 已启用，强制继续全流程。")
+        else:
+            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，判定为非交易日，正常退出。")
+            return 0
     # 上传原始抓取
     _upload_dir(raw_dir, f"{config.PQIAN_PREFIX}raw/{date8_val}/")
 

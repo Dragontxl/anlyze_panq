@@ -4,7 +4,12 @@ on:
   schedule:
     # 北京时间周一至周五 08:10 = UTC 00:10
     - cron: "10 0 * * 1-5"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "强制运行（跳过东方财富早餐存在性校验，用于手动验证全流程）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +32,7 @@ jobs:
       ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
       ALERT_SMTP_PASS: ${{ secrets.ALERT_SMTP_PASS }}
       ALERT_TO: ${{ secrets.ALERT_TO }}
+      FORCE_RUN: ${{ github.event.inputs.force_run }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

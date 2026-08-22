@@ -36,6 +36,9 @@ THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
 THS_7X24_PAGE_SIZE = 400
 THS_7X24_MAX_PAGES = int(_env("THS_7X24_MAX_PAGES", "5"))
 
+# 调试开关：跳过「东方财富早餐存在性」校验，强制跑全流程（仅用于手动验证）
+FORCE_RUN = _env("FORCE_RUN", "false").lower() in ("1", "true", "yes")
+
 # 本地模板路径（相对于仓库根）
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
 EXAMPLE_TEMPLATE = os.path.join(TEMPLATE_DIR, "example_panq.txt")
