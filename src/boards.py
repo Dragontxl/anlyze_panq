@@ -124,17 +124,51 @@ def run(date8: str, out_dir: str) -> list:
     return all_records
 
 
+def _rank_by_frequency(records: list, top_n: int = None) -> list:
+    """按板块分组：同一股票跨交易日去重，按出现频次降序取每板块 Top-N（不足则取实际）。"""
+    from collections import defaultdict
+
+    top_n = top_n if top_n is not None else config.BOARDS_TOP_N
+    by_sector = defaultdict(list)
+    for r in records:
+        sec = r.get("sector")
+        code = r.get("stock_code")
+        if not sec or not code:
+            continue
+        by_sector[sec].append(r)
+
+    out = []
+    for sec, recs in by_sector.items():
+        freq = defaultdict(int)
+        rep = {}
+        for r in recs:
+            freq[r["stock_code"]] += 1
+            cur = rep.get(r["stock_code"])
+            # 以最近交易日那条作为代表
+            if cur is None or (r.get("trade_date", "") > cur.get("trade_date", "")):
+                rep[r["stock_code"]] = r
+        # 频次降序；同频次按交易日降序（稳定排序两步实现）
+        ranked = sorted(rep.values(), key=lambda x: x.get("trade_date", ""), reverse=True)
+        ranked.sort(key=lambda x: -freq[x["stock_code"]])
+        out.extend(ranked[:top_n])
+    return out
+
+
 def filter_by_news(records: list, news_text: str) -> list:
-    """按新闻内容筛选相关板块个股；无匹配则返回最近一个交易日的全部。"""
+    """按新闻内容筛选相关板块个股；无匹配则返回最近一个交易日的全部。
+    返回结果已按板块做「跨日去重 + 频次 Top-N」收敛，控制 token 体量。"""
     sectors = {r["sector"] for r in records if r.get("sector")}
     matched = set()
     for s in sectors:
         if s and s in news_text:
             matched.add(s)
     if matched:
-        return [r for r in records if r.get("sector") in matched]
-    # 兜底：最近交易日
-    if records:
-        latest = max(r["trade_date"] for r in records if r.get("trade_date"))
-        return [r for r in records if r.get("trade_date") == latest]
-    return records
+        selected = [r for r in records if r.get("sector") in matched]
+    else:
+        # 兜底：最近交易日
+        if records:
+            latest = max(r["trade_date"] for r in records if r.get("trade_date"))
+            selected = [r for r in records if r.get("trade_date") == latest]
+        else:
+            selected = records
+    return _rank_by_frequency(selected)
