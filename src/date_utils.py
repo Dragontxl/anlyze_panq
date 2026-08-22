@@ -20,6 +20,12 @@ def cn_date(dt: datetime = None) -> str:
     return f"{dt.month}月{dt.day}日"
 
 
+def cn_date_from_8(date8_str: str) -> str:
+    """由 YYYYMMDD 推导中文月日，如 20260822 -> 8月22日。"""
+    dt = datetime.strptime(date8_str, "%Y%m%d")
+    return f"{dt.month}月{dt.day}日"
+
+
 def today_start_ts(dt: datetime = None) -> int:
     """当日 00:00:00 (Asia/Shanghai) 的 Unix 秒级时间戳。"""
     dt = dt or now_shanghai()
