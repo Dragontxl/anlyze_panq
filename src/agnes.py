@@ -8,6 +8,14 @@ import config
 
 
 # ---------- Google Gemini（优先，使用官方 google-genai SDK） ----------
+# 一旦检测到当日额度耗尽(429)，本次进程内后续调用直接回退 Agnes，不再空耗额度
+_GEMINI_EXHAUSTED = False
+
+
+def _gemini_chat_edge():
+    return _GEMINI_EXHAUSTED
+
+
 def _gemini_chat(
     messages: list,
     temperature: float = 0.0,
@@ -15,6 +23,9 @@ def _gemini_chat(
     retries: int = 3,
 ) -> str:
     """调用 Google Gemini（google-genai SDK）生成文本。"""
+    global _GEMINI_EXHAUSTED
+    if _GEMINI_EXHAUSTED:
+        raise RuntimeError("Gemini 当日额度已耗尽，跳过以回退 Agnes")
     try:
         from google import genai
         from google.genai import types
@@ -56,6 +67,12 @@ def _gemini_chat(
             return text
         except Exception as e:  # noqa: BLE001
             last_err = e
+            msg = str(e)
+            # 429/额度耗尽：当日配额已用完，重试无意义，直接抛出让上层回退 Agnes
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower():
+                _GEMINI_EXHAUSTED = True
+                print(f"[GEMINI] 额度耗尽(429)，将回退 Agnes hub: {e}")
+                raise
             print(f"[GEMINI] 调用失败(第{attempt}次): {e}")
             time.sleep(3 * attempt)
     raise RuntimeError(f"Gemini 调用失败: {last_err}")
