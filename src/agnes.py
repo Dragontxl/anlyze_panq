@@ -161,4 +161,14 @@ def _extract_json(text: str):
         raise ValueError("模型输出中未找到 JSON 数组/对象")
     decoder = json.JSONDecoder()
     obj, _ = decoder.raw_decode(text[start:])
+    # 若模型把数组包在对象里（如 {"events":[...]} / {"result":[...]}），
+    # 自动取出其中的列表，提升对输出格式的容忍度
+    if isinstance(obj, dict):
+        for key in ("events", "event", "result", "results", "data", "items",
+                    "list", "array", "news", "deduped"):
+            if key in obj and isinstance(obj[key], list):
+                return obj[key]
+        for v in obj.values():
+            if isinstance(v, list):
+                return v
     return obj

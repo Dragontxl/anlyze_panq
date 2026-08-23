@@ -101,7 +101,7 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
     try:
         events = agnes.agnes_chat_json(messages, max_tokens=8000, retries=3)
         if not isinstance(events, list):
-            raise ValueError("Agnes 返回非列表")
+            raise ValueError("模型返回非列表（JSON 顶层非数组）")
         # 规范化
         norm = []
         for e in events:
