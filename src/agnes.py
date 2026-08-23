@@ -43,6 +43,10 @@ def _gemini_chat(
                     system_instruction=sys_text,
                     temperature=temperature,
                     max_output_tokens=max_tokens,
+                    # 关闭自动函数调用（AFC），既无需工具也会消除 SDK 的推荐警告
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
                 ),
             )
             text = getattr(resp, "text", None) or ""
