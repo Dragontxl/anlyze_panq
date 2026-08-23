@@ -14,7 +14,7 @@ AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "180"))
 
 # ---------- Google Gemini（优先模型） ----------
 GEMINI_API_KEY = _env("GEMINI_API_KEY")
-GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-3.7-flash")  # 请按实际可用模型名设置 Secret
+GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-3.6-flash")  # 请按实际可用模型名设置 Secret
 GEMINI_BASE_URL = _env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
 
 # ---------- Cloudflare R2 ----------
