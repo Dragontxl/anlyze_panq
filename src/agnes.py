@@ -1,4 +1,4 @@
-"""Agnes AI API 封装（OpenAI 兼容 Chat Completions）。"""
+"""模型调用封装：优先 Google Gemini，失败回退 Agnes hub（OpenAI 兼容）。"""
 import json
 import time
 
@@ -7,7 +7,65 @@ import requests
 import config
 
 
-def agnes_chat(
+# ---------- Google Gemini（优先） ----------
+def _gemini_chat(
+    messages: list,
+    temperature: float = 0.0,
+    max_tokens: int = 8000,
+    retries: int = 3,
+) -> str:
+    """调用 Google Gemini generateContent，返回文本。"""
+    url = f"{config.GEMINI_BASE_URL}/models/{config.GEMINI_MODEL}:generateContent"
+    headers = {"Content-Type": "application/json"}
+
+    contents = []
+    sys_text = None
+    for m in messages:
+        role = m.get("role")
+        text = m.get("content", "")
+        if role == "system":
+            sys_text = text
+            continue
+        contents.append(
+            {"role": "user" if role == "user" else "model", "parts": [{"text": text}]}
+        )
+
+    payload = {
+        "contents": contents,
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+    }
+    if sys_text:
+        payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(
+                url,
+                headers=headers,
+                params={"key": config.GEMINI_API_KEY},
+                json=payload,
+                timeout=config.AGNES_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                body = resp.text[:800]
+                raise RuntimeError(f"HTTP {resp.status_code} {resp.reason}: {body}")
+            data = resp.json()
+            cand = (data.get("candidates") or [{}])[0]
+            parts = (cand.get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts)
+            if not text or not text.strip():
+                raise RuntimeError(f"返回内容为空 (HTTP {resp.status_code})")
+            return text
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            print(f"[GEMINI] 调用失败(第{attempt}次): {e}")
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"Gemini 调用失败: {last_err}")
+
+
+# ---------- Agnes hub（回退） ----------
+def _agnes_hub_chat(
     messages: list,
     temperature: float = 0.0,
     max_tokens: int = 8000,
@@ -29,12 +87,12 @@ def agnes_chat(
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=config.AGNES_TIMEOUT)
+            resp = requests.post(
+                url, headers=headers, json=payload, timeout=config.AGNES_TIMEOUT
+            )
             if resp.status_code != 200:
                 body = resp.text[:800]
-                raise RuntimeError(
-                    f"HTTP {resp.status_code} {resp.reason}: {body}"
-                )
+                raise RuntimeError(f"HTTP {resp.status_code} {resp.reason}: {body}")
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
             if not content or not content.strip():
@@ -47,8 +105,23 @@ def agnes_chat(
     raise RuntimeError(f"Agnes 调用失败: {last_err}")
 
 
+def agnes_chat(
+    messages: list,
+    temperature: float = 0.0,
+    max_tokens: int = 8000,
+    retries: int = 3,
+) -> str:
+    """优先 Gemini；未配置或失败后回退 Agnes hub。"""
+    if config.GEMINI_API_KEY:
+        try:
+            return _gemini_chat(messages, temperature, max_tokens, retries)
+        except Exception as e:  # noqa: BLE001
+            print(f"[AGNES] Gemini 主模型失败，回退 Agnes hub: {e}")
+    return _agnes_hub_chat(messages, temperature, max_tokens, retries)
+
+
 def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) -> object:
-    """调用 Agnes 并尽量解析为 JSON 对象；失败抛异常由调用方降级。
+    """调用模型并尽量解析为 JSON 对象；失败抛异常由调用方降级。
 
     若首次输出不是合法 JSON，会让模型做「自我修复」：把错误原文退回，
     仅要求返回修正后的合法 JSON，再解析一次，提升结构化场景的鲁棒性。
@@ -66,7 +139,7 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
             fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2)
             return _extract_json(fixed)
         except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Agnes JSON 解析/修复失败: {e}")
+            raise RuntimeError(f"JSON 解析/修复失败: {e}")
 
 
 def _extract_json(text: str):

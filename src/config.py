@@ -12,6 +12,11 @@ AGNES_BASE_URL = _env("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
 AGNES_MODEL = _env("AGNES_MODEL", "agnes-2.5-flash")
 AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "180"))
 
+# ---------- Google Gemini（优先模型） ----------
+GEMINI_API_KEY = _env("GEMINI_API_KEY")
+GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-flash-3.7")  # 请按实际可用模型名设置 Secret
+GEMINI_BASE_URL = _env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+
 # ---------- Cloudflare R2 ----------
 R2_ACCOUNT_ID = _env("R2_ACCOUNT_ID")
 R2_ACCESS_KEY_ID = _env("R2_ACCESS_KEY_ID")

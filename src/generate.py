@@ -39,11 +39,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
         "按给定模板的版式生成盘前纪要。"
     )
     user = f"""# 任务
-依据下方「去重新闻」与「板块梯队数据」，严格按照「模板示例」的八段版式生成《A股盘前重点资讯分析》。
+依据下方「去重新闻」与「板块梯队数据」，严格按照「模板示例」的八段版式生成《A股盘前纪要》。
 只分析新闻对 A 股沪深两市的影响，不分析 ST / *ST 股票；输出内容中不要出现文件名。
 
 # 标题日期的硬性要求（最重要）
-- 本篇纪要的标题必须是「{cn_date} A股盘前重点资讯分析」，日期严禁使用其它任何日期。
+- 本篇纪要的标题必须是「{cn_date} A股盘前纪要」，日期严禁使用其它任何日期。
 - 即使下方新闻中提及了其它日期（如次一交易日），标题与开篇日期也必须固定为 {cn_date}。
 
 # 分类与标注要求
@@ -61,7 +61,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
 # 去重新闻（已跨源去重，每条标注首个信源）
 {news_text}
 
-请直接输出完整纪要正文（必须以「{cn_date} A股盘前重点资讯分析」作为首行标题）。"""
+请直接输出完整纪要正文（必须以「{cn_date} A股盘前纪要」作为首行标题）。"""
 
     messages = [
         {"role": "system", "content": system},
@@ -71,8 +71,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
 
     # 强制规范化标题日期：无论模型输出何种日期，统一为运行日
     text = re.sub(
-        r"\d{1,2}月\d{1,2}日\s*A股盘前重点资讯分析",
-        f"{cn_date} A股盘前重点资讯分析",
+        r"\d{1,2}月\d{1,2}日\s*A股盘前纪要",
+        f"{cn_date} A股盘前纪要",
         text,
     )
 
