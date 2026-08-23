@@ -124,7 +124,7 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
     try:
         return _extract_json(text)
     except Exception as first_err:  # noqa: BLE001
-        print(f"[AGNES] JSON 解析失败，尝试自我修复: {first_err}")
+        print(f"[MODEL] JSON 解析失败，尝试自我修复: {first_err}")
         repair_msgs = [
             {"role": "system", "content": "你是 JSON 修复器，只输出修正后的合法 JSON，不要任何额外说明。"},
             {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
