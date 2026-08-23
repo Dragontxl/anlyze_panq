@@ -125,6 +125,18 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
         return _extract_json(text)
     except Exception as first_err:  # noqa: BLE001
         print(f"[MODEL] JSON 解析失败，尝试自我修复: {first_err}")
+        if "未找到 JSON" in str(first_err):
+            # 模型根本没输出 JSON：用强化指令重跑原任务，而非“修正”一段不存在的 JSON
+            reinforce = list(messages) + [
+                {"role": "user", "content": "重要：你必须且只能输出一个 JSON 数组，"
+                 "不要任何解释文字、不要代码围栏。请重新基于原始素材生成。"}
+            ]
+            try:
+                fixed = agnes_chat(reinforce, temperature=0.0, max_tokens=max_tokens, retries=2)
+                return _extract_json(fixed)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"JSON 解析/修复失败: {e}")
+        # 有 JSON 但语法错误：退回让模型修正
         repair_msgs = [
             {"role": "system", "content": "你是 JSON 修复器，只输出修正后的合法 JSON，不要任何额外说明。"},
             {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
