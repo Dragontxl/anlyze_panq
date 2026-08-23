@@ -88,7 +88,8 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
         "输出去重后的有序事件列表，使用如下 JSON 数组格式（可用 ```json 代码块包裹，也可以直接输出数组）：\n"
         '[{"source":"首个信源名","title":"事件标题","summary":"一句话摘要","detail":"保留该信源原文或精简正文"}]\n'
         "严格遵守：JSON 字符串值中禁止出现英文双引号(\")与换行符，如确需引用请使用中文引号「」；"
-        "确保输出是合法可解析的 JSON。若素材中没有任何有效资讯，请直接输出空数组 []。\n\n"
+        "确保输出是合法可解析的 JSON，且务必完整闭合——数组首尾中括号必须成对、字符串引号必须成对、"
+        "内容不得被截断，输出以 ] 结束。若素材中没有任何有效资讯，请直接输出空数组 []。\n\n"
         "素材如下：\n" + source_blocks
     )
 
@@ -110,9 +111,9 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
                 "summary": e.get("summary", ""),
                 "detail": e.get("detail", ""),
             })
-        print(f"[DEDUP] Agnes 去重完成，事件数: {len(norm)}")
+        print(f"[DEDUP] 跨源去重完成，事件数: {len(norm)}")
     except Exception as e:  # noqa: BLE001
-        print(f"[DEDUP] Agnes 去重失败，启用启发式降级: {e}")
+        print(f"[DEDUP] 跨源去重失败，启用启发式降级: {e}")
         norm = _fallback(fetch_result)
 
     with open(os.path.join(out_dir, "news_dedup.json"), "w", encoding="utf-8") as f:
