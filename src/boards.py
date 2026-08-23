@@ -124,11 +124,36 @@ def run(date8: str, out_dir: str) -> list:
     return all_records
 
 
-def _rank_by_frequency(records: list, top_n: int = None) -> list:
-    """按板块分组：同一股票跨交易日去重，按出现频次降序取每板块 Top-N（不足则取实际）。"""
+def _rank_active_stocks(records: list, top_n: int = None) -> list:
+    """按板块分组，对每只活跃股做「时效性 + 涨停强度」综合评分，取每板块 Top-N。
+
+    评分维度（避免只按出现次数而漏掉近期强板股）：
+      - 时效性 recency = 1/(1+距最近交易日的天数)，最近一日 = 1.0
+      - 一字板 yizi：任意一次 limit_up_time 为 09:25（开盘即封死）→ +60
+      - 连板数 max_tier：tier_count 最大值 → +15/板
+      - 近一日涨停 recent（距最近交易日 <=1 天）→ +40
+      - 出现次数 freq → +2/次（仅作辅助）
+    同分按 最近交易日降序、频次降序。
+    """
     from collections import defaultdict
+    import datetime as _dt
 
     top_n = top_n if top_n is not None else config.BOARDS_TOP_N
+
+    all_dates = [r["trade_date"] for r in records if r.get("trade_date")]
+    latest_day = max(all_dates) if all_dates else ""
+    latest_date_obj = None
+    try:
+        latest_date_obj = _dt.datetime.strptime(latest_day, "%Y%m%d").date()
+    except Exception:  # noqa: BLE001
+        latest_date_obj = None
+
+    def _d(s):
+        try:
+            return _dt.datetime.strptime(s, "%Y%m%d").date()
+        except Exception:  # noqa: BLE001
+            return None
+
     by_sector = defaultdict(list)
     for r in records:
         sec = r.get("sector")
@@ -139,24 +164,39 @@ def _rank_by_frequency(records: list, top_n: int = None) -> list:
 
     out = []
     for sec, recs in by_sector.items():
-        freq = defaultdict(int)
-        rep = {}
+        stocks = defaultdict(list)
         for r in recs:
-            freq[r["stock_code"]] += 1
-            cur = rep.get(r["stock_code"])
-            # 以最近交易日那条作为代表
-            if cur is None or (r.get("trade_date", "") > cur.get("trade_date", "")):
-                rep[r["stock_code"]] = r
-        # 频次降序；同频次按交易日降序（稳定排序两步实现）
-        ranked = sorted(rep.values(), key=lambda x: x.get("trade_date", ""), reverse=True)
-        ranked.sort(key=lambda x: -freq[x["stock_code"]])
-        out.extend(ranked[:top_n])
+            stocks[r["stock_code"]].append(r)
+
+        scored = []
+        for code, rs in stocks.items():
+            freq = len(rs)
+            dated = [r for r in rs if r.get("trade_date")]
+            latest_rec = max(dated, key=lambda r: r.get("trade_date", "")) if dated else rs[0]
+            days_ago = None
+            if latest_date_obj:
+                d = _d(latest_rec.get("trade_date", ""))
+                if d:
+                    days_ago = (latest_date_obj - d).days
+            recency = 1.0 / (1 + days_ago) if days_ago is not None else 0.0
+            yizi = 1 if any(
+                str(r.get("limit_up_time", "")).strip() in ("09:25", "09:25:00")
+                for r in rs
+            ) else 0
+            tiers = [int(r["tier_count"]) for r in rs if str(r.get("tier_count", "")).isdigit()]
+            max_tier = max(tiers) if tiers else 0
+            recent = 1 if (days_ago is not None and days_ago <= 1) else 0
+            score = recency * 100 + yizi * 60 + max_tier * 15 + recent * 40 + freq * 2
+            scored.append((score, latest_rec.get("trade_date", ""), freq, latest_rec))
+        # 分数降序；同分按最近交易日降序、频次降序
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        out.extend([item[3] for item in scored[:top_n]])
     return out
 
 
 def filter_by_news(records: list, news_text: str) -> list:
     """按新闻内容筛选相关板块个股；无匹配则返回最近一个交易日的全部。
-    返回结果已按板块做「跨日去重 + 频次 Top-N」收敛，控制 token 体量。"""
+    返回结果已按板块做「跨日去重 + 强度 Top-N」收敛，控制 token 体量。"""
     sectors = {r["sector"] for r in records if r.get("sector")}
     matched = set()
     for s in sectors:
@@ -171,4 +211,4 @@ def filter_by_news(records: list, news_text: str) -> list:
             selected = [r for r in records if r.get("trade_date") == latest]
         else:
             selected = records
-    return _rank_by_frequency(selected)
+    return _rank_active_stocks(selected)
