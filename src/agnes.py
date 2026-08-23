@@ -48,6 +48,7 @@ def _gemini_chat(
             text = getattr(resp, "text", None) or ""
             if not text or not text.strip():
                 raise RuntimeError("返回内容为空")
+            print(f"[GEMINI] 调用成功 (模型: {config.GEMINI_MODEL})")
             return text
         except Exception as e:  # noqa: BLE001
             last_err = e
