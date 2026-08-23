@@ -12,10 +12,6 @@ import config
 _GEMINI_EXHAUSTED = False
 
 
-def _gemini_chat_edge():
-    return _GEMINI_EXHAUSTED
-
-
 def _gemini_chat(
     messages: list,
     temperature: float = 0.0,
