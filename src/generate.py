@@ -14,11 +14,11 @@ def _read_template() -> str:
 
 
 def _build_news_text(events: list) -> str:
-    # 控制 token 体量：最多取前 200 条（已按信源优先级排序）
-    events = events[:200]
+    # Gemini 1M 上下文，放宽上限：最多取前 400 条，单条正文 3000 字
+    events = events[:400]
     lines = []
     for i, e in enumerate(events, 1):
-        detail = (e.get("detail") or e.get("summary") or "")[:1500]
+        detail = (e.get("detail") or e.get("summary") or "")[:3000]
         lines.append(f"【事件{i}】信源:{e.get('source','')} | 标题:{e.get('title','')}\n{detail}")
     return "\n\n".join(lines)
 

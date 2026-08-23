@@ -17,10 +17,10 @@ SOURCE_ORDER = [
 ]
 
 
-# 7×24 仅保留最近若干条（控制 prompt 体量，避免 Agnes 上游 500/超时）
-MAX_7X24_FOR_DEDUP = 150
-MAX_LINE_LEN = 160
-MAX_BLOCK_CHARS = 8000  # 单源文本最大字符，超出截断（去重只需摘要级上下文）
+# 7×24 仅保留最近若干条（Gemini 1M 上下文，放宽上限以保留更完整素材）
+MAX_7X24_FOR_DEDUP = 400
+MAX_LINE_LEN = 300
+MAX_BLOCK_CHARS = 20000  # 单源文本最大字符，超出截断
 
 
 def _truncate(text: str, limit: int) -> str:
