@@ -7,55 +7,47 @@ import requests
 import config
 
 
-# ---------- Google Gemini（优先） ----------
+# ---------- Google Gemini（优先，使用官方 google-genai SDK） ----------
 def _gemini_chat(
     messages: list,
     temperature: float = 0.0,
     max_tokens: int = 8000,
     retries: int = 3,
 ) -> str:
-    """调用 Google Gemini generateContent，返回文本。"""
-    url = f"{config.GEMINI_BASE_URL}/models/{config.GEMINI_MODEL}:generateContent"
-    headers = {"Content-Type": "application/json"}
+    """调用 Google Gemini（google-genai SDK）生成文本。"""
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as e:  # noqa: BLE001
+        raise RuntimeError(f"未安装 google-genai: {e}")
 
-    contents = []
+    client = genai.Client(api_key=config.GEMINI_API_KEY)
+
     sys_text = None
+    contents = []
     for m in messages:
         role = m.get("role")
         text = m.get("content", "")
         if role == "system":
             sys_text = text
             continue
-        contents.append(
-            {"role": "user" if role == "user" else "model", "parts": [{"text": text}]}
-        )
-
-    payload = {
-        "contents": contents,
-        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
-    }
-    if sys_text:
-        payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+        contents.append(text)
 
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.post(
-                url,
-                headers=headers,
-                params={"key": config.GEMINI_API_KEY},
-                json=payload,
-                timeout=config.AGNES_TIMEOUT,
+            resp = client.models.generate_content(
+                model=config.GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=sys_text,
+                    temperature=temperature,
+                    max_output_tokens=max_tokens,
+                ),
             )
-            if resp.status_code != 200:
-                body = resp.text[:800]
-                raise RuntimeError(f"HTTP {resp.status_code} {resp.reason}: {body}")
-            data = resp.json()
-            cand = (data.get("candidates") or [{}])[0]
-            parts = (cand.get("content") or {}).get("parts") or []
-            text = "".join(p.get("text", "") for p in parts)
+            text = getattr(resp, "text", None) or ""
             if not text or not text.strip():
-                raise RuntimeError(f"返回内容为空 (HTTP {resp.status_code})")
+                raise RuntimeError("返回内容为空")
             return text
         except Exception as e:  # noqa: BLE001
             last_err = e
