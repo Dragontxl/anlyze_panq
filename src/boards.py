@@ -129,9 +129,9 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
 
     评分维度（避免只按出现次数而漏掉近期强板股）：
       - 时效性 recency = 1/(1+距最近交易日的天数)，最近一日 = 1.0（唯一时效因子，避免重复加分）
-      - 一字板 yizi：任意一次 limit_up_time 为 09:25（开盘即封死）→ +60
-      - 连板数 max_tier：tier_count 最大值 → +15/板
-      - 出现次数 freq → +2/次（仅作辅助）
+      - 一字板 yizi：仅看最近一个交易日的 limit_up_time 是否为 09:25（开盘即封死）→ +60
+      - 连板数 max_tier：仅取最近一个交易日的 tier_count（历史连板数不计入）→ +15/板
+      - 出现次数 freq → +2/次（仅作辅助，统计全周期出现次数）
     同分按 最近交易日降序、频次降序。
     """
     from collections import defaultdict
@@ -178,12 +178,9 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
                 if d:
                     days_ago = (latest_date_obj - d).days
             recency = 1.0 / (1 + days_ago) if days_ago is not None else 0.0
-            yizi = 1 if any(
-                str(r.get("limit_up_time", "")).strip() in ("09:25", "09:25:00")
-                for r in rs
-            ) else 0
-            tiers = [int(r["tier_count"]) for r in rs if str(r.get("tier_count", "")).isdigit()]
-            max_tier = max(tiers) if tiers else 0
+            # 强度信号只看最近一个交易日，避免历史连板/一字板被计入当前强度
+            yizi = 1 if str(latest_rec.get("limit_up_time", "")).strip() in ("09:25", "09:25:00") else 0
+            max_tier = int(latest_rec["tier_count"]) if str(latest_rec.get("tier_count", "")).isdigit() else 0
             score = recency * 100 + yizi * 60 + max_tier * 15 + freq * 2
             scored.append((score, latest_rec.get("trade_date", ""), freq, latest_rec))
         # 分数降序；同分按最近交易日降序、频次降序
