@@ -106,7 +106,8 @@ def agnes_chat(
     """优先 Gemini；未配置或失败后回退 Agnes hub。"""
     if config.GEMINI_API_KEY:
         try:
-            return _gemini_chat(messages, temperature, max_tokens, retries)
+            # 优先模型给更多重试，以挺过 Gemini 的瞬时 503 限流
+            return _gemini_chat(messages, temperature, max_tokens, retries + 2)
         except Exception as e:  # noqa: BLE001
             print(f"[AGNES] Gemini 主模型失败，回退 Agnes hub: {e}")
     return _agnes_hub_chat(messages, temperature, max_tokens, retries)
