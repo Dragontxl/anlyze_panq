@@ -128,10 +128,9 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
     """按板块分组，对每只活跃股做「时效性 + 涨停强度」综合评分，取每板块 Top-N。
 
     评分维度（避免只按出现次数而漏掉近期强板股）：
-      - 时效性 recency = 1/(1+距最近交易日的天数)，最近一日 = 1.0
+      - 时效性 recency = 1/(1+距最近交易日的天数)，最近一日 = 1.0（唯一时效因子，避免重复加分）
       - 一字板 yizi：任意一次 limit_up_time 为 09:25（开盘即封死）→ +60
       - 连板数 max_tier：tier_count 最大值 → +15/板
-      - 近一日涨停 recent（距最近交易日 <=1 天）→ +40
       - 出现次数 freq → +2/次（仅作辅助）
     同分按 最近交易日降序、频次降序。
     """
@@ -185,8 +184,7 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
             ) else 0
             tiers = [int(r["tier_count"]) for r in rs if str(r.get("tier_count", "")).isdigit()]
             max_tier = max(tiers) if tiers else 0
-            recent = 1 if (days_ago is not None and days_ago <= 1) else 0
-            score = recency * 100 + yizi * 60 + max_tier * 15 + recent * 40 + freq * 2
+            score = recency * 100 + yizi * 60 + max_tier * 15 + freq * 2
             scored.append((score, latest_rec.get("trade_date", ""), freq, latest_rec))
         # 分数降序；同分按最近交易日降序、频次降序
         scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
