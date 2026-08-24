@@ -95,22 +95,50 @@ def _find_first_link_with_keyword(url: str, keyword: str):
     return None
 
 
+# 东方财富「财经早餐」栏目（ccjdd）列表由 JS 动态加载，静态页抓不到标题，
+# 改为直连其数据接口（栏目 ID=344）。返回 JSONP。
+_EASTMONEY_BREAKFAST_API = (
+    "https://np-listapi.eastmoney.com/comm/web/getNewsByColumns"
+    "?client=web&biz=web_news_col&column=344&order=1&needInteractData=0"
+    "&page_index=1&page_size=30&req_trace={trace}&"
+    "fields=code,showTime,title,mediaName,summary,image,url,uniqueUrl,Np_dst"
+    "&types=1,20&callback=_emcb"
+)
+_EASTMONEY_BREAKFAST_HEADERS = dict(HEADERS)
+_EASTMONEY_BREAKFAST_HEADERS.update({"Referer": "https://finance.eastmoney.com/a/ccjdd.html"})
+
+
 def find_eastmoney_breakfast(cn_date: str):
-    """东方财富财经早餐存在性校验 + 定位正文链接。"""
-    url = "https://finance.eastmoney.com/a/ccjdd.html"
-    html = _get(url).text
-    soup = BeautifulSoup(html, "html.parser")
+    """东方财富财经早餐存在性校验 + 定位正文链接（走列表数据接口）。"""
+    import uuid
+
+    api = _EASTMONEY_BREAKFAST_API.format(trace=uuid.uuid4())
+    try:
+        resp = _get(api, headers=_EASTMONEY_BREAKFAST_HEADERS)
+        text = resp.text.strip()
+        if text.startswith("_emcb("):
+            text = text[6:]
+        if text.endswith(");"):
+            text = text[:-2]
+        elif text.endswith(")"):
+            text = text[:-1]
+        data = json.loads(text)
+        items = (data.get("data") or {}).get("list", []) or []
+    except Exception as e:  # noqa: BLE001
+        print(f"[FETCH] 东方财富早餐接口解析失败: {e}")
+        return None
+
     target = f"东方财富财经早餐 {cn_date}"
-    for a in soup.find_all("a"):
-        txt = a.get_text(strip=True)
-        if target in txt and a.get("href"):
-            href = a["href"]
+    for it in items:
+        title = it.get("title", "") or ""
+        if target in title:
+            href = it.get("url") or it.get("uniqueUrl") or ""
             if href.startswith("//"):
                 href = "https:" + href
             elif href.startswith("/"):
                 from urllib.parse import urljoin
-                href = urljoin(url, href)
-            return txt, href
+                href = urljoin(api, href)
+            return title, href
     return None
 
 
