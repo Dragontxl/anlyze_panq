@@ -151,13 +151,30 @@ def fetch_eastmoney(cn_date: str):
     return title, extract_article(url)
 
 
-def fetch_cls():
+def fetch_cls(max_retries: int = 3, retry_wait: int = 60):
+    """财联社【早报】可能略晚于东方财富早餐发布，故未在页面出现时重试。
+
+    返回正文字符串；始终未取到返回 None（调用方可将其视作可选源跳过）。
+    """
     url = "https://www.cls.cn/subject/1151"
-    found = _find_first_link_with_keyword(url, "【早报】")
-    if not found:
-        return None
-    title, link = found
-    return extract_article(link)
+    for attempt in range(1, max_retries + 1):
+        try:
+            found = _find_first_link_with_keyword(url, "【早报】")
+        except Exception as e:  # noqa: BLE001
+            print(f"[FETCH] 财联社早报列表请求失败(第{attempt}次): {e}")
+            found = None
+        if found:
+            title, link = found
+            text = extract_article(link)
+            if text:
+                print(f"[FETCH] 财联社早报获取成功: {len(text)} 字符 ({title})")
+                return text
+            print(f"[FETCH] 财联社早报链接已定位但正文为空(第{attempt}次)，将重试")
+        else:
+            print(f"[FETCH] 财联社早报链接未找到(第{attempt}次)")
+        if attempt < max_retries:
+            time.sleep(retry_wait)
+    return None
 
 
 def fetch_yicai():
