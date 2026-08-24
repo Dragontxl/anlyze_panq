@@ -97,7 +97,7 @@ def _find_first_link_with_keyword(url: str, keyword: str):
 
 def find_eastmoney_breakfast(cn_date: str):
     """东方财富财经早餐存在性校验 + 定位正文链接。"""
-    url = "https://finance.eastmoney.com/a/ccjdd"
+    url = "https://finance.eastmoney.com/a/ccjdd.html"
     html = _get(url).text
     soup = BeautifulSoup(html, "html.parser")
     target = f"东方财富财经早餐 {cn_date}"
