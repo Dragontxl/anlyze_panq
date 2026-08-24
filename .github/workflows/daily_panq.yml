@@ -1,9 +1,8 @@
 name: 盘前纪要每日生成
 
 on:
-  schedule:
-    # 北京时间周一至周五 08:10 = UTC 00:10
-    - cron: "10 0 * * 1-5"
+  # 定时由外部服务(cron-job.org 等)每日 08:10 精确调用 workflow_dispatch 触发，
+  # 不再使用 GitHub 自带 schedule（共享 runner 排队延迟可达 1~2 小时，且晚于 9:30 开盘）。
   workflow_dispatch:
     inputs:
       force_run:
