@@ -193,7 +193,7 @@ def fetch_ths_zaopan():
 
 
 def extract_gonggao(text: str) -> list:
-    """从同花顺早盘文本中提取【公司公告】表格，返回 [(公司名称, 事项), ...]。
+    """从同花顺早盘文本中提取【公司公告】表格，返回 [{"公司名称":.., "事项":..}, ...]。
 
     表格形如：
         【公司公告】
@@ -226,7 +226,7 @@ def extract_gonggao(text: str) -> list:
             continue
         if all(ch in "-: " for ch in "".join(cells)):  # 分隔行 |---|---|
             continue
-        rows.append((cells[0], cells[1]))
+        rows.append({"公司名称": cells[0], "事项": cells[1]})
     return rows
 
 
@@ -328,18 +328,22 @@ def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
         alert.send_source_alert("同花顺早盘", str(e), date8)
         result["ths_zaopan"] = ""
     else:
-        # 公司公告 CSV（与 ths_zaopan.txt 同目录）
+        # 公司公告（与 ths_zaopan.txt 同目录）：gonggao.json 供其它模块读取，gonggao.csv 供人工查看
         try:
             gonggao = extract_gonggao(result.get("ths_zaopan", ""))
             if gonggao:
-                with open(os.path.join(raw_dir, "gonggao.csv"), "w", encoding="utf-8-sig", newline="") as f:
+                json_path = os.path.join(raw_dir, "gonggao.json")
+                with open(json_path, "w", encoding="utf-8") as f:
+                    json.dump(gonggao, f, ensure_ascii=False, indent=2)
+                csv_path = os.path.join(raw_dir, "gonggao.csv")
+                with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
                     w = csv.writer(f)
                     w.writerow(["公司名称", "事项"])
-                    for name, matter in gonggao:
-                        w.writerow([name, matter])
-                print(f"[FETCH] 公司公告 CSV 生成成功: {len(gonggao)} 条 -> {os.path.join(raw_dir, 'gonggao.csv')}")
+                    for row in gonggao:
+                        w.writerow([row["公司名称"], row["事项"]])
+                print(f"[FETCH] 公司公告生成成功: {len(gonggao)} 条 -> {json_path} / {csv_path}")
         except Exception as e:  # noqa: BLE001
-            print(f"[FETCH] 公司公告 CSV 生成失败: {e}")
+            print(f"[FETCH] 公司公告生成失败: {e}")
 
     # 5) 同花顺 7×24（当日 00:00 起）
     start_ts = date_utils.today_start_ts()
