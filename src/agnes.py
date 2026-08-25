@@ -152,14 +152,22 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
                 fixed = agnes_chat(reinforce, temperature=0.0, max_tokens=max_tokens, retries=2)
                 return _extract_json(fixed)
             except Exception as e:  # noqa: BLE001
-                raise RuntimeError(f"JSON 解析/修复失败: {e}")
-        # 有 JSON 但语法错误：退回让模型修正
-        repair_msgs = [
-            {"role": "system", "content": "你是 JSON 修复器，只输出修正后的合法 JSON，不要任何额外说明。"},
-            {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
-        ]
+                print(f"[MODEL] 强化重跑仍失败: {e}")
+        else:
+            # 有 JSON 但语法错误：退回让模型修正
+            repair_msgs = [
+                {"role": "system", "content": "你是 JSON 修复器，只输出修正后的合法 JSON，不要任何额外说明。"},
+                {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
+            ]
+            try:
+                fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2)
+                return _extract_json(fixed)
+            except Exception as e:  # noqa: BLE001
+                print(f"[MODEL] 语法修复仍失败: {e}")
+        # Gemini 多次仍产出不了合法 JSON → 跨模型回退 Agnes hub 重新生成一次
+        print("[MODEL] Gemini 多次未能产出合法 JSON，回退 Agnes hub 重新生成")
         try:
-            fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2)
+            fixed = _agnes_hub_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries)
             return _extract_json(fixed)
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f"JSON 解析/修复失败: {e}")
