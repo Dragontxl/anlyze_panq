@@ -1,4 +1,5 @@
 """多源财经资讯抓取：东方财富早餐 / 财联社早报 / 第一财经盘前必读 / 同花顺早盘 / 同花顺7×24。"""
+import csv
 import json
 import os
 import re
@@ -191,6 +192,44 @@ def fetch_ths_zaopan():
     return extract_article(url)
 
 
+def extract_gonggao(text: str) -> list:
+    """从同花顺早盘文本中提取【公司公告】表格，返回 [(公司名称, 事项), ...]。
+
+    表格形如：
+        【公司公告】
+        | 公司名称 | 事项 |
+        |---|---|
+        | 新易盛 | 2026年上半年净利润75.29亿元，同比增长90.98% |
+    """
+    if not text:
+        return []
+    rows = []
+    in_section = False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("【") and s.endswith("】"):
+            if "公司公告" in s:
+                in_section = True
+                continue
+            if in_section:
+                break
+            continue
+        if not in_section or not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = [c for c in cells if c != ""]
+        if len(cells) < 2:
+            continue
+        if cells[0] == "公司名称":  # 表头
+            continue
+        if all(ch in "-: " for ch in "".join(cells)):  # 分隔行 |---|---|
+            continue
+        rows.append((cells[0], cells[1]))
+    return rows
+
+
 def fetch_ths_7x24(start_ts: int) -> list:
     """抓取当日 00:00 起同花顺7×24快讯；失败则邮件告警并返回空列表。"""
     items = []
@@ -288,6 +327,19 @@ def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
     except Exception as e:  # noqa: BLE001
         alert.send_source_alert("同花顺早盘", str(e), date8)
         result["ths_zaopan"] = ""
+    else:
+        # 公司公告 CSV（与 ths_zaopan.txt 同目录）
+        try:
+            gonggao = extract_gonggao(result.get("ths_zaopan", ""))
+            if gonggao:
+                with open(os.path.join(raw_dir, "gonggao.csv"), "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["公司名称", "事项"])
+                    for name, matter in gonggao:
+                        w.writerow([name, matter])
+                print(f"[FETCH] 公司公告 CSV 生成成功: {len(gonggao)} 条 -> {os.path.join(raw_dir, 'gonggao.csv')}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[FETCH] 公司公告 CSV 生成失败: {e}")
 
     # 5) 同花顺 7×24（当日 00:00 起）
     start_ts = date_utils.today_start_ts()
