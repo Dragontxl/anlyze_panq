@@ -17,6 +17,7 @@ def _gemini_chat(
     temperature: float = 0.0,
     max_tokens: int = 8000,
     retries: int = 3,
+    json_mode: bool = False,
 ) -> str:
     """调用 Google Gemini（google-genai SDK）生成文本。"""
     global _GEMINI_EXHAUSTED
@@ -43,18 +44,22 @@ def _gemini_chat(
     last_err = None
     for attempt in range(1, retries + 1):
         try:
+            cfg_kwargs = dict(
+                system_instruction=sys_text,
+                temperature=temperature,
+                max_output_tokens=max_tokens,
+                # 关闭自动函数调用（AFC），既无需工具也会消除 SDK 的推荐警告
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                    disable=True
+                ),
+            )
+            if json_mode:
+                # JSON 模式：强制模型只输出合法 JSON，几乎消除“未找到 JSON”与格式错
+                cfg_kwargs["response_mime_type"] = "application/json"
             resp = client.models.generate_content(
                 model=config.GEMINI_MODEL,
                 contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_text,
-                    temperature=temperature,
-                    max_output_tokens=max_tokens,
-                    # 关闭自动函数调用（AFC），既无需工具也会消除 SDK 的推荐警告
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                        disable=True
-                    ),
-                ),
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             text = getattr(resp, "text", None) or ""
             if not text or not text.strip():
@@ -80,6 +85,7 @@ def _agnes_hub_chat(
     temperature: float = 0.0,
     max_tokens: int = 8000,
     retries: int = 3,
+    json_mode: bool = False,
 ) -> str:
     """调用 Agnes Chat Completions，返回 assistant 文本内容。"""
     url = f"{config.AGNES_BASE_URL}/chat/completions"
@@ -93,6 +99,9 @@ def _agnes_hub_chat(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if json_mode:
+        # JSON 模式：要求 Agnes 仅返回 JSON 对象
+        payload["response_format"] = {"type": "json_object"}
 
     last_err = None
     for attempt in range(1, retries + 1):
@@ -120,24 +129,25 @@ def agnes_chat(
     temperature: float = 0.0,
     max_tokens: int = 8000,
     retries: int = 3,
+    json_mode: bool = False,
 ) -> str:
     """优先 Gemini；未配置或失败后回退 Agnes hub。"""
     if config.GEMINI_API_KEY:
         try:
             # 优先模型给更多重试，以挺过 Gemini 的瞬时 503 限流
-            return _gemini_chat(messages, temperature, max_tokens, retries + 2)
+            return _gemini_chat(messages, temperature, max_tokens, retries + 2, json_mode)
         except Exception as e:  # noqa: BLE001
             print(f"[AGNES] Gemini 主模型失败，回退 Agnes hub: {e}")
-    return _agnes_hub_chat(messages, temperature, max_tokens, retries)
+    return _agnes_hub_chat(messages, temperature, max_tokens, retries, json_mode)
 
 
-def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) -> object:
+def agnes_chat_json(messages: list, max_tokens: int = 16000, retries: int = 3) -> object:
     """调用模型并尽量解析为 JSON 对象；失败抛异常由调用方降级。
 
     若首次输出不是合法 JSON，会让模型做「自我修复」：把错误原文退回，
     仅要求返回修正后的合法 JSON，再解析一次，提升结构化场景的鲁棒性。
     """
-    text = agnes_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries)
+    text = agnes_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries, json_mode=True)
     try:
         return _extract_json(text)
     except Exception as first_err:  # noqa: BLE001
@@ -149,7 +159,7 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
                  "不要任何解释文字、不要代码围栏。请重新基于原始素材生成。"}
             ]
             try:
-                fixed = agnes_chat(reinforce, temperature=0.0, max_tokens=max_tokens, retries=2)
+                fixed = agnes_chat(reinforce, temperature=0.0, max_tokens=max_tokens, retries=2, json_mode=True)
                 return _extract_json(fixed)
             except Exception as e:  # noqa: BLE001
                 print(f"[MODEL] 强化重跑仍失败: {e}")
@@ -160,14 +170,14 @@ def agnes_chat_json(messages: list, max_tokens: int = 8000, retries: int = 3) ->
                 {"role": "user", "content": f"以下 JSON 存在语法错误，请修正为合法 JSON 并仅输出该 JSON：\n{text}"},
             ]
             try:
-                fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2)
+                fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2, json_mode=True)
                 return _extract_json(fixed)
             except Exception as e:  # noqa: BLE001
                 print(f"[MODEL] 语法修复仍失败: {e}")
         # Gemini 多次仍产出不了合法 JSON → 跨模型回退 Agnes hub 重新生成一次
         print("[MODEL] Gemini 多次未能产出合法 JSON，回退 Agnes hub 重新生成")
         try:
-            fixed = _agnes_hub_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries)
+            fixed = _agnes_hub_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries, json_mode=True)
             return _extract_json(fixed)
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f"JSON 解析/修复失败: {e}")

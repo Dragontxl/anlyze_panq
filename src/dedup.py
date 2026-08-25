@@ -89,7 +89,9 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
         '[{"source":"首个信源名","title":"事件标题","summary":"一句话摘要","detail":"保留该信源原文或精简正文"}]\n'
         "严格遵守：JSON 字符串值中禁止出现英文双引号(\")与换行符，如确需引用请使用中文引号「」；"
         "确保输出是合法可解析的 JSON，且务必完整闭合——数组首尾中括号必须成对、字符串引号必须成对、"
-        "内容不得被截断，输出以 ] 结束。若素材中没有任何有效资讯，请直接输出空数组 []。\n\n"
+        "内容不得被截断，输出以 ] 结束。若素材中没有任何有效资讯，请直接输出空数组 []。\n"
+        "输出务必紧凑：不要多余缩进/换行，summary 控制在 20 字内，detail 精简到必要信息即可，"
+        "以尽量缩短输出长度、避免被截断。\n\n"
         "素材如下：\n" + source_blocks
     )
 
@@ -99,7 +101,7 @@ def run(fetch_result: dict, date8: str, out_dir: str) -> list:
     ]
 
     try:
-        events = agnes.agnes_chat_json(messages, max_tokens=8000, retries=3)
+        events = agnes.agnes_chat_json(messages, max_tokens=16000, retries=3)
         if not isinstance(events, list):
             raise ValueError("模型返回非列表（JSON 顶层非数组）")
         # 规范化
