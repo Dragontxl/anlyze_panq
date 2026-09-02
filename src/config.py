@@ -38,6 +38,9 @@ ALERT_SMTP_USER = _env("ALERT_SMTP_USER", "REDACTED")
 ALERT_SMTP_PASS = _env("ALERT_SMTP_PASS")
 ALERT_TO = _env("ALERT_TO", "REDACTED")
 
+# 同花顺 single_kline（公告日期判定）
+THS_FUYAO_AUTH = _env("THS_FUYAO_AUTH", "")
+
 # 同花顺 7×24 快讯接口
 THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
 THS_7X24_PAGE_SIZE = 400

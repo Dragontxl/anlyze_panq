@@ -1,4 +1,4 @@
-"""主流程编排：日期校验 → 多源抓取 → 去重 → 板块合并 → 生成纪要 → 上传 R2。"""
+"""主流程编排：日期校验 → 多源抓取 → 去重 → 板块合并 → 公告爬取 → 生成纪要 → 上传 R2。"""
 import os
 import sys
 import traceback
@@ -8,6 +8,7 @@ import date_utils
 import fetch
 import dedup
 import boards
+import poster
 import generate
 import r2_client
 import alert
@@ -30,10 +31,12 @@ def main():
     raw_dir = os.path.join(base, "pqian", "raw", date8_val)
     dedup_dir = os.path.join(base, "pqian", "dedup", date8_val)
     boards_dir = os.path.join(base, "boardstidui")
+    poster_dir = os.path.join(base, "poster")
     out_dir = os.path.join(base, "pqian")
     os.makedirs(raw_dir, exist_ok=True)
     os.makedirs(dedup_dir, exist_ok=True)
     os.makedirs(boards_dir, exist_ok=True)
+    os.makedirs(poster_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
 
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
@@ -56,6 +59,14 @@ def main():
 
     # ③ 板块梯队合并（R2 列举 + 合并 + 上传）
     records = boards.run(date8_val, boards_dir)
+
+    # ③.5 公告爬取（独立存储，不进纪要）
+    poster_data = poster.run(date8_val, cn_date_val, poster_dir)
+    if poster_data:
+        r2_client.upload_file(
+            os.path.join(poster_dir, f"{date8_val}_poster.csv"),
+            f"poster/{date8_val}_poster.csv",
+        )
 
     # ④ 生成纪要
     out_path = generate.run(events, records, date8_val, out_dir)
