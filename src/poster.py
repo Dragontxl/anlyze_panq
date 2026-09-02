@@ -54,7 +54,7 @@ KLINE_PAYLOAD = {
 # ---------- 公告速递页面 ----------
 ANNOUNCEMENT_URL = (
     "http://data.10jqka.com.cn/market/ggsd/board/2/order/asc/"
-    "page/{page}/ajax/1/free/1/"
+    "page/{page}/"
 )
 ANNOUNCEMENT_HEADERS = {
     "User-Agent": (
@@ -63,11 +63,8 @@ ANNOUNCEMENT_HEADERS = {
     ),
     "Accept": "text/html, */*; q=0.01",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    "X-Requested-With": "XMLHttpRequest",
     "Referer": "http://data.10jqka.com.cn/market/ggsd/",
 }
-if config.THS_GGSD_COOKIE:
-    ANNOUNCEMENT_HEADERS["Cookie"] = config.THS_GGSD_COOKIE
 
 # 公告表格正则（与 pilot poster_scraper.py 一致）
 _ROW_RE = re.compile(
@@ -182,8 +179,6 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
             resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
             if resp.status_code != 200:
                 print(f"[POSTER] 公告页 {page} 请求失败: HTTP {resp.status_code}")
-                if resp.status_code == 401 and not config.THS_GGSD_COOKIE:
-                    print("[POSTER] 提示: 请设置环境变量 THS_GGSD_COOKIE（hexin-v 值）")
                 if page == 1:
                     alert.send_source_alert(
                         "同花顺公告", f"HTTP {resp.status_code}", date8
