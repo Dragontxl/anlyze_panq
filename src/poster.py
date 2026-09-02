@@ -66,6 +66,8 @@ ANNOUNCEMENT_HEADERS = {
     "X-Requested-With": "XMLHttpRequest",
     "Referer": "http://data.10jqka.com.cn/market/ggsd/",
 }
+if config.THS_GGSD_COOKIE:
+    ANNOUNCEMENT_HEADERS["Cookie"] = config.THS_GGSD_COOKIE
 
 # 公告表格正则（与 pilot poster_scraper.py 一致）
 _ROW_RE = re.compile(
@@ -173,24 +175,15 @@ def _parse_announcements_from_html(html: str) -> list:
 def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> list:
     """分页爬取 (start_date, end_date] 范围公告，遇 min_date <= start_date 停止。"""
     all_announcements = []
-    # 先访问主页面获取 cookie（hexin-v 等反爬 token）
-    session = requests.Session()
-    try:
-        session.get(
-            "http://data.10jqka.com.cn/market/ggsd/",
-            headers=ANNOUNCEMENT_HEADERS,
-            timeout=15,
-        )
-    except Exception as e:
-        print(f"[POSTER] 主页面 cookie 获取失败: {e}")
-
     page = 1
     while True:
         try:
             url = ANNOUNCEMENT_URL.format(page=page)
-            resp = session.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
+            resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
             if resp.status_code != 200:
                 print(f"[POSTER] 公告页 {page} 请求失败: HTTP {resp.status_code}")
+                if resp.status_code == 401 and not config.THS_GGSD_COOKIE:
+                    print("[POSTER] 提示: 请设置环境变量 THS_GGSD_COOKIE（hexin-v 值）")
                 if page == 1:
                     alert.send_source_alert(
                         "同花顺公告", f"HTTP {resp.status_code}", date8
