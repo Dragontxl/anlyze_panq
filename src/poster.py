@@ -170,16 +170,31 @@ def _parse_announcements_from_html(html: str) -> list:
     return result
 
 
-def _crawl_announcements(start_date: str, end_date: str) -> list:
+def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> list:
     """分页爬取 (start_date, end_date] 范围公告，遇 min_date <= start_date 停止。"""
     all_announcements = []
+    # 先访问主页面获取 cookie（hexin-v 等反爬 token）
+    session = requests.Session()
+    try:
+        session.get(
+            "http://data.10jqka.com.cn/market/ggsd/",
+            headers=ANNOUNCEMENT_HEADERS,
+            timeout=15,
+        )
+    except Exception as e:
+        print(f"[POSTER] 主页面 cookie 获取失败: {e}")
+
     page = 1
     while True:
         try:
             url = ANNOUNCEMENT_URL.format(page=page)
-            resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
+            resp = session.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
             if resp.status_code != 200:
                 print(f"[POSTER] 公告页 {page} 请求失败: HTTP {resp.status_code}")
+                if page == 1:
+                    alert.send_source_alert(
+                        "同花顺公告", f"HTTP {resp.status_code}", date8
+                    )
                 break
             announcements = _parse_announcements_from_html(resp.text)
             if not announcements:
@@ -225,7 +240,7 @@ def run(date8: str, cn_date: str, poster_dir: str) -> list:
     print(f"[POSTER] 倒数第二个交易日: {second_last}, 今天: {today_str}")
 
     # 爬取公告
-    announcements = _crawl_announcements(second_last, today_str)
+    announcements = _crawl_announcements(second_last, today_str, date8)
     print(f"[POSTER] 共爬取 {len(announcements)} 条公告")
 
     # 写 CSV
