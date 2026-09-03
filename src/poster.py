@@ -189,11 +189,13 @@ def _parse_announcements_from_api(api_data: dict) -> list:
 def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> list:
     """分页爬取 (start_date, end_date] 范围公告。
 
+    按股票代码去重：同一股票代码只保留获取到的第一条公告。
     停止条件（与 pilot poster_east_scraper.py 一致）：
     - 当页无目标日期公告且有更早日期 → 停止
     - page * page_size >= total_hits → 最后一页
     """
     all_announcements = []
+    seen_codes = set()
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     page = 1
@@ -224,6 +226,11 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
             for ann in announcements:
                 if not ann["日期"]:
                     continue
+                # 股票代码去重：同代码只保留第一条（含无代码条目，按空码处理亦只保留首条）
+                code = ann["股票代码"]
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
                 ann_dt = datetime.strptime(ann["日期"], "%Y-%m-%d")
                 if start_dt < ann_dt <= end_dt:
                     all_announcements.append(ann)
