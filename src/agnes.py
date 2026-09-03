@@ -15,7 +15,7 @@ _GEMINI_EXHAUSTED = False
 def _gemini_chat(
     messages: list,
     temperature: float = 0.0,
-    max_tokens: int = 8000,
+    max_tokens: int = 65500,
     retries: int = 3,
     json_mode: bool = False,
 ) -> str:
@@ -83,7 +83,7 @@ def _gemini_chat(
 def _agnes_hub_chat(
     messages: list,
     temperature: float = 0.0,
-    max_tokens: int = 8000,
+    max_tokens: int = 65500,
     retries: int = 3,
     json_mode: bool = False,
 ) -> str:
@@ -127,7 +127,7 @@ def _agnes_hub_chat(
 def agnes_chat(
     messages: list,
     temperature: float = 0.0,
-    max_tokens: int = 8000,
+    max_tokens: int = 65500,
     retries: int = 3,
     json_mode: bool = False,
 ) -> str:

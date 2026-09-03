@@ -68,7 +68,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
-    text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=8000, retries=3)
+    text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=65500, retries=3)
 
     # 强制规范化标题日期：无论模型输出何种日期，统一为运行日
     text = re.sub(
