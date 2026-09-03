@@ -1,7 +1,6 @@
-"""同花顺公告速递爬取：获取倒数第二个交易日公告，落盘 poster.csv。"""
+"""东方财富公告爬取：获取倒数第二个交易日公告，落盘 poster.csv。"""
 import csv
 import os
-import re
 import time
 from datetime import datetime
 
@@ -51,34 +50,24 @@ KLINE_PAYLOAD = {
     "gpid": 1,
 }
 
-# ---------- 公告速递页面 ----------
+# ---------- 东方财富公告 API（https://data.eastmoney.com/notices/ 数据接口） ----------
 ANNOUNCEMENT_URL = (
-    "http://data.10jqka.com.cn/market/ggsd/board/2/order/asc/"
-    "page/{page}/"
+    "https://np-anotice-stock.eastmoney.com/api/security/ann"
+    "?page_size={page_size}&page_index={page_index}"
+    "&ann_type=SHA,CYB,SZA,BJA,INV&client_source=web&f_node=0"
 )
 ANNOUNCEMENT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html, */*; q=0.01",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    "Referer": "http://data.10jqka.com.cn/market/ggsd/",
+    "Referer": "https://data.eastmoney.com/notices/",
 }
 
-# 公告表格正则（与 pilot poster_scraper.py 一致）
-_ROW_RE = re.compile(
-    r"<tr>\s*<td>\d+</td>"
-    r"\s*<td[^>]*>(\d{4}-\d{2}-\d{2})</td>"
-    r"\s*<td[^>]*><a[^>]*href=\"[^\"]*?/(\d{6})/news/[^\"]*\"[^>]*>[^<]*</a></td>"
-    r"\s*<td[^>]*><a[^>]*>([^<]*)</a></td>"
-    r"\s*<td[^>]*>([^<]*)</td>"
-    r"\s*<td[^>]*>([^<]*)</td>"
-    r"\s*<td[^>]*>(.*?)</td>",
-    re.DOTALL,
-)
-_LINK_RE = re.compile(r'href="(https?://[^"]+)"')
-_TITLE_RE = re.compile(r'<a[^>]*href="https?://[^"]*"[^>]*>([^<]+)</a>')
+ANN_PAGE_SIZE = 50
+CSV_FIELDS = ["日期", "股票代码", "股票名称", "最新价", "涨跌幅", "公告标题", "公告链接", "公告类型"]
 
 
 # ---------- single_kline：获取交易日列表 ----------
@@ -144,67 +133,121 @@ def _get_second_last_trading_day() -> str | None:
     return dates[0]
 
 
-# ---------- 公告速递页面解析 ----------
+# ---------- 东方财富公告解析 ----------
 
-def _parse_announcements_from_html(html: str) -> list:
-    """正则解析单页 HTML，返回 [{日期,股票代码,股票名称,最新价,涨跌幅,公告标题,公告链接}]。"""
-    tbody_match = re.search(r"<tbody>(.*?)</tbody>", html, re.DOTALL)
-    if not tbody_match:
-        return []
-    rows = _ROW_RE.findall(tbody_match.group(1))
-    result = []
-    for row in rows:
-        date, code, name, price, change, ann_section = row
-        link_match = _LINK_RE.search(ann_section)
-        title_match = _TITLE_RE.search(ann_section)
-        result.append({
-            "日期": date,
-            "股票代码": code,
-            "股票名称": name.strip(),
-            "最新价": price.strip(),
-            "涨跌幅": change.strip(),
-            "公告标题": title_match.group(1).strip() if title_match else "",
-            "公告链接": link_match.group(1) if link_match else "",
-        })
-    return result
+def _parse_announcements_from_api(api_data: dict) -> list:
+    """解析东财公告 API 响应，返回公告字典列表（含公告类型）。"""
+    announcements = []
+    try:
+        data = api_data.get("data", {})
+        for item in data.get("list", []):
+            try:
+                codes = item.get("codes", [])
+                if codes:
+                    stock_code = codes[0].get("stock_code", "")
+                    stock_name = codes[0].get("short_name", "")
+                else:
+                    stock_code = ""
+                    stock_name = ""
+
+                title = item.get("title", "") or item.get("title_ch", "")
+
+                columns = item.get("columns", [])
+                ann_type = columns[0].get("column_name", "") if columns else ""
+
+                # notice_date 与网页显示一致；display_time 为实际发布时间
+                notice_date = item.get("notice_date", "")
+                notice_date = notice_date.split(" ")[0] if notice_date else ""
+                display_time = item.get("display_time", "")
+                publish_date = display_time.split(" ")[0] if display_time else notice_date
+
+                art_code = item.get("art_code", "")
+                ann_link = (
+                    f"https://data.eastmoney.com/notices/ann/{art_code}.html"
+                    if art_code else ""
+                )
+
+                announcements.append({
+                    "日期": notice_date,
+                    "发布日期": publish_date,
+                    "股票代码": stock_code,
+                    "股票名称": stock_name,
+                    "最新价": "",
+                    "涨跌幅": "",
+                    "公告标题": title,
+                    "公告链接": ann_link,
+                    "公告类型": ann_type,
+                })
+            except Exception as e:  # noqa: BLE001
+                print(f"[POSTER] 解析单条公告失败: {e}")
+                continue
+    except Exception as e:  # noqa: BLE001
+        print(f"[POSTER] 解析API响应失败: {e}")
+    return announcements
 
 
 def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> list:
-    """分页爬取 (start_date, end_date] 范围公告，遇 min_date <= start_date 停止。"""
+    """分页爬取 (start_date, end_date] 范围公告。
+
+    停止条件（与 pilot poster_east_scraper.py 一致）：
+    - 当页无目标日期公告且有更早日期 → 停止
+    - page * page_size >= total_hits → 最后一页
+    """
     all_announcements = []
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+    end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     page = 1
     while True:
         try:
-            url = ANNOUNCEMENT_URL.format(page=page)
+            url = ANNOUNCEMENT_URL.format(
+                page_size=ANN_PAGE_SIZE, page_index=page
+            )
             resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
             if resp.status_code != 200:
                 print(f"[POSTER] 公告页 {page} 请求失败: HTTP {resp.status_code}")
                 if page == 1:
                     alert.send_source_alert(
-                        "同花顺公告", f"HTTP {resp.status_code}", date8
+                        "东方财富公告", f"HTTP {resp.status_code}", date8
                     )
                 break
-            announcements = _parse_announcements_from_html(resp.text)
+            api_data = resp.json()
+            if not api_data.get("success"):
+                print(f"[POSTER] API返回错误: {api_data.get('message', '未知错误')}")
+                break
+            announcements = _parse_announcements_from_api(api_data)
             if not announcements:
                 print(f"[POSTER] 公告页 {page} 无数据，停止")
                 break
-            # 过滤日期范围
-            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+
+            has_target = False
+            has_older = False
             for ann in announcements:
+                if not ann["日期"]:
+                    continue
                 ann_dt = datetime.strptime(ann["日期"], "%Y-%m-%d")
                 if start_dt < ann_dt <= end_dt:
                     all_announcements.append(ann)
-            dates_in_page = [a["日期"] for a in announcements]
-            min_date = min(dates_in_page)
-            max_date = max(dates_in_page)
-            print(f"[POSTER] 公告页 {page}: {len(announcements)} 条, {min_date}~{max_date}")
-            if min_date <= start_date:
-                print(f"[POSTER] 已覆盖到倒数第二个交易日，停止翻页")
+                    has_target = True
+                elif ann_dt <= start_dt:
+                    has_older = True
+
+            dates_in_page = [a["日期"] for a in announcements if a["日期"]]
+            if dates_in_page:
+                print(
+                    f"[POSTER] 公告页 {page}: {len(announcements)} 条, "
+                    f"{min(dates_in_page)}~{max(dates_in_page)}"
+                )
+                if not has_target and has_older:
+                    print("[POSTER] 当前页已无目标日期公告，停止翻页")
+                    break
+
+            total_hits = api_data.get("data", {}).get("total_hits", 0)
+            if page * ANN_PAGE_SIZE >= total_hits:
+                print("[POSTER] 已到最后一页")
                 break
             page += 1
             time.sleep(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"[POSTER] 公告页 {page} 爬取异常: {e}")
             break
     return all_announcements
@@ -234,13 +277,10 @@ def run(date8: str, cn_date: str, poster_dir: str) -> list:
     # 写 CSV
     csv_path = os.path.join(poster_dir, f"{date8}_poster.csv")
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=["日期", "股票代码", "股票名称", "最新价", "涨跌幅", "公告标题", "公告链接"],
-        )
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
         for ann in announcements:
-            writer.writerow(ann)
+            writer.writerow({k: ann.get(k, "") for k in CSV_FIELDS})
     print(f"[POSTER] CSV 已保存: {csv_path}")
 
     if not announcements:

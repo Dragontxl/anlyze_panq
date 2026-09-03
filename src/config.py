@@ -41,9 +41,6 @@ ALERT_TO = _env("ALERT_TO", "REDACTED")
 # 同花顺 single_kline（公告日期判定）
 THS_FUYAO_AUTH = _env("THS_FUYAO_AUTH", "")
 
-# 同花顺公告速递 cookie（hexin-v 为关键反爬 token，JS 生成，requests 无法自动获取）
-THS_GGSD_COOKIE = _env("THS_GGSD_COOKIE", "")
-
 # 同花顺 7×24 快讯接口
 THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
 THS_7X24_PAGE_SIZE = 400
