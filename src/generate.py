@@ -6,11 +6,114 @@ import agnes
 import boards
 import config
 import date_utils
+import yd_reason
 
 
 def _read_template() -> str:
     with open(config.EXAMPLE_TEMPLATE, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def _tokenize_reason(reason: str) -> list:
+    """把异动原因切分为语义 token：按 + 、/、空格、括号等分隔，保留 ≥3 字片段。"""
+    import re as _re
+    parts = _re.split(r"[+、,/，；;\s（）()【】\[\]]+", reason or "")
+    return [p for p in (s.strip() for s in parts) if len(p) >= 3]
+
+
+def _window_hits(reason: str, news_text: str, grams4: set) -> str | None:
+    """在异动原因的 token 中找出现在新闻里的最长子串窗口（≥4 字；3 字 token 整词匹配）。
+
+    用新闻 4-gram 集合预过滤，避免大量全文扫描。
+    """
+    best = None
+    for tok in _tokenize_reason(reason):
+        L = len(tok)
+        if L == 3:
+            if tok in news_text and best is None:
+                best = tok
+            continue
+        for n in range(min(L, 10), 3, -1):
+            for i in range(L - n + 1):
+                w = tok[i:i + n]
+                if w[:4] not in grams4:
+                    continue
+                if w in news_text:
+                    if best is None or len(w) > len(best):
+                        best = w
+                    break
+            if best is not None and len(best) >= n:
+                break
+    return best
+
+
+def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
+    """构建强关联个股池，返回去重后的池（最多 YD_POOL_MAX 条，强候选优先）。
+
+    池1 主体直接命中（strong-entity）：异动原因 token 内 ≥4 字窗口原样出现在新闻
+      且窗口非泛概念词（如「长江存储」），涵盖 参股/持股/供货/代理 等直接关系。
+    池1b 产业+地域双重命中（strong-loc）：窗口为泛概念词（如「智能机器」）但
+      原因同时含新闻地域词（如「深圳」）→ 同样置顶候选。
+    池2 概念/板块命中（weak）：泛概念窗口或板块标签命中，供模型关联参考。
+    """
+    if not yd_rows or not news_text:
+        return []
+    # 新闻 4-gram 集合（预过滤用）
+    grams4 = {news_text[i:i + 4] for i in range(len(news_text) - 3)}
+    # 新闻命中的板块集合（与 boards.filter_by_news 同规则）
+    sectors = {r["sector"] for r in records if r.get("sector")}
+    matched_sectors = {s for s in sectors if s and s in news_text}
+    # 新闻出现的地域词
+    news_locs = {loc for loc in yd_reason.LOCATIONS if loc in news_text}
+    # 泛概念词库：板块名 ∪ 全量 labels ∪ 地域词，用于降级泛命中
+    generic = set(matched_sectors) | set(yd_reason.LOCATIONS)
+    for row in yd_rows:
+        for lb in row.get("labels", []):
+            if lb:
+                generic.add(lb)
+
+    strong, weak, seen = [], [], set()
+    for row in yd_rows:
+        code = row["stock_code"]
+        if not code or code in seen:
+            continue
+        seen.add(code)  # 无论入池与否均标记，保持与库顺序一致的"首个优先"
+        reason = row["reason"] or ""
+        entry = dict(row)
+
+        window = _window_hits(reason, news_text, grams4)
+        is_generic = bool(window) and any(window in g for g in generic)
+        loc_hit = next((loc for loc in news_locs if loc in reason), None)
+
+        if window and not is_generic:
+            entry["pool_type"] = "strong-entity"
+            entry["match"] = window
+            strong.append(entry)
+        elif window and loc_hit:
+            entry["pool_type"] = "strong-loc"
+            entry["match"] = f"{window}+{loc_hit}(地域)"
+            strong.append(entry)
+        elif window:
+            entry["pool_type"] = "weak-concept"
+            entry["match"] = window
+            weak.append(entry)
+        elif matched_sectors:
+            blob = reason + "".join(row.get("labels", []))
+            sec = next((s for s in matched_sectors if s in blob), None)
+            if sec:
+                entry["pool_type"] = "weak-sector"
+                entry["match"] = sec
+                weak.append(entry)
+
+    # 强候选按命中窗口长度降序（越长越具体），弱候选按库序
+    strong.sort(key=lambda e: len(e["match"]), reverse=True)
+    pool = strong + weak
+    if len(pool) > config.YD_POOL_MAX:
+        pool = pool[: config.YD_POOL_MAX]
+    n_e = sum(1 for p in pool if p["pool_type"] == "strong-entity")
+    n_l = sum(1 for p in pool if p["pool_type"] == "strong-loc")
+    print(f"[GEN] 强关联池: 主体命中 {n_e} + 产业+地域 {n_l} + 概念候选 {len(pool) - n_e - n_l}，共 {len(pool)} 条")
+    return pool
 
 
 def _build_news_text(events: list) -> str:
@@ -23,7 +126,7 @@ def _build_news_text(events: list) -> str:
     return "\n\n".join(lines)
 
 
-def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
+def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: list = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
@@ -33,6 +136,10 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
     relevant = boards.filter_by_news(board_records, news_text)
     import json
     boards_json = json.dumps(relevant, ensure_ascii=False, indent=2)
+
+    # 强关联个股池（异动原因库 × 新闻）
+    pool = _build_relevance_pool(yd_rows or [], news_text, board_records)
+    pool_json = json.dumps(pool, ensure_ascii=False, indent=2)
 
     system = (
         "你是专业的 A 股盘前资讯分析师。请严格依据提供的去重新闻与板块梯队数据，"
@@ -53,11 +160,24 @@ def run(events: list, board_records: list, date8: str, out_dir: str) -> str:
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
 
+# 强关联个股规则（置顶规则，优先级高于涨停梯队排序）
+- 「个股关联池」来自异动原因库，每条含 stock_name/reason/labels 及 pool_type（命中方式）与 match（命中片段）：
+  · strong-entity：reason 中存在新闻主体直接关联（如「长江存储IPO」↔ reason「参股长江存储」「供货长江存储」），最强信号。
+  · strong-loc：产业概念命中 + reason 同时含新闻地域（如「深圳机器人方案」↔ reason 含「机器人」且含「深圳」），同置顶。
+  · weak-concept / weak-sector：仅概念/板块重合，供参考，不算强关联。
+- 新闻涉及特定主体（公司/项目/产品/指数）且池中个股与其有 参股/持股/供货/代理/中标/合作/收购 等直接关系 → 该股为该新闻「强关联股」。
+- 强关联股必须排在对应主题个股表的最前面（先于涨停梯队股）。
+- 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因为主。
+- 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
+
 # 模板示例（严格参照其结构与风格，仅参考版式，不要照搬其日期与内容）
 {template}
 
 # 板块梯队数据（JSON，含近 20 交易日活跃涨停个股，供你关联个股使用）
 {boards_json}
+
+# 个股关联池（异动原因库，命中当日新闻；reason 为其历史异动原因，labels 为概念标签）
+{pool_json}
 
 # 去重新闻（已跨源去重，每条标注首个信源）
 {news_text}
