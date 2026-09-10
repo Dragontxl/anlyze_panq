@@ -126,7 +126,7 @@ def _build_news_text(events: list) -> str:
     return "\n\n".join(lines)
 
 
-def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: list = None) -> str:
+def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: list = None, poster_data: list = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
@@ -140,6 +140,14 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
     # 强关联个股池（异动原因库 × 新闻）
     pool = _build_relevance_pool(yd_rows or [], news_text, board_records)
     pool_json = json.dumps(pool, ensure_ascii=False, indent=2)
+
+    # 公告数据格式化（供"正面信息"/"负面信息"使用）
+    poster_lines = []
+    for ann in (poster_data or []):
+        poster_lines.append(
+            f"{ann.get('股票名称','')}\t{ann.get('公告标题','')}\t{ann.get('公告类型','')}"
+        )
+    poster_text = "\n".join(poster_lines) if poster_lines else "（无公告数据）"
 
     system = (
         "你是专业的 A 股盘前资讯分析师。请严格依据提供的去重新闻与板块梯队数据，"
@@ -170,6 +178,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
 - 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因为主。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
 
+# 正面/负面信息规则（第三段「公司与个股」）
+- 「正面信息」和「负面/需关注信息」必须且只能使用「公告数据」中的真实公司公告，严禁使用「个股关联池」（异动原因库）中的内容。
+- 公告数据格式：股票名称\t公告标题\t公告类型。从中筛选利好/利空事件填入表格。
+- 若公告数据为空，该段写"暂无重要公告"即可，切勿编造。
+
 # 模板示例（严格参照其结构与风格，仅参考版式，不要照搬其日期与内容）
 {template}
 
@@ -178,6 +191,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
 
 # 个股关联池（异动原因库，命中当日新闻；reason 为其历史异动原因，labels 为概念标签）
 {pool_json}
+
+# 公告数据（东方财富公告 API，上个交易日15:00至当前的公司公告，含公告标题与类型）
+{poster_text}
 
 # 去重新闻（已跨源去重，每条标注首个信源）
 {news_text}
