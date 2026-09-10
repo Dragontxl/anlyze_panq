@@ -159,7 +159,8 @@ def _parse_announcements_from_api(api_data: dict) -> list:
                 notice_date = item.get("notice_date", "")
                 notice_date = notice_date.split(" ")[0] if notice_date else ""
                 display_time = item.get("display_time", "")
-                publish_date = display_time.split(" ")[0] if display_time else notice_date
+                # 存完整发布时间（精确到秒），用于 display_time 过滤
+                publish_date = display_time[:19] if display_time else notice_date
 
                 art_code = item.get("art_code", "")
                 ann_link = (
@@ -189,8 +190,10 @@ def _parse_announcements_from_api(api_data: dict) -> list:
 def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> list:
     """分页爬取 (start_date, end_date] 范围公告。
 
-    按股票代码去重：同一股票代码只保留获取到的第一条公告。
-    停止条件（与 pilot poster_east_scraper.py 一致）：
+    API 加 begin_time/end_time 参数做服务端日期过滤，避免未来日期公告占满
+    分页导致漏抓目标日期数据。实际发布时间(display_time)存入"发布日期"字段。
+    按股票代码去重：同代码只保留首条。
+    停止条件：
     - 当页无目标日期公告且有更早日期 → 停止
     - page * page_size >= total_hits → 最后一页
     """
@@ -203,7 +206,7 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
         try:
             url = ANNOUNCEMENT_URL.format(
                 page_size=ANN_PAGE_SIZE, page_index=page
-            )
+            ) + f"&begin_time={start_date}&end_time={end_date}"
             resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=15)
             if resp.status_code != 200:
                 print(f"[POSTER] 公告页 {page} 请求失败: HTTP {resp.status_code}")
