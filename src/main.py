@@ -13,6 +13,29 @@ import generate
 import yd_reason
 import r2_client
 import alert
+import wecom
+
+
+def _wecom_success(cn_date_val: str, news_count: int, poster_count: int, r2_panq_key: str, r2_poster_key: str) -> None:
+    """成功推送：运行摘要 + R2 链接。"""
+    lines = [
+        f"✅ 盘前纪要已生成 · {cn_date_val}",
+        f"新闻事件: {news_count} 条",
+        f"公告: {poster_count} 条",
+    ]
+    if r2_poster_key:
+        lines.append(f"[查看公告 CSV](https://{config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/{r2_poster_key})")
+    lines.append(f"[查看纪要](https://{config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/{r2_panq_key})")
+    wecom.send("\n".join(lines))
+
+
+def _wecom_failure(cn_date_val: str, err: str) -> None:
+    """失败推送。"""
+    wecom.send(
+        f"❌ 盘前纪要生成失败 · {cn_date_val}\n"
+        f"错误: {err[:200]}"
+    )
+
 
 
 def _upload_dir(local_dir: str, r2_prefix: str):
@@ -75,6 +98,11 @@ def main():
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
 
     print(f"==== 完成：{out_path} ====")
+    r2_poster_key = f"poster/{date8_val}_poster.csv" if poster_data else ""
+    _wecom_success(
+        cn_date_val, len(events), len(poster_data or []),
+        f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt", r2_poster_key,
+    )
     return 0
 
 
@@ -84,4 +112,5 @@ if __name__ == "__main__":
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         alert.send_fatal_alert(str(e), date_utils.date8())
+        _wecom_failure(date_utils.cn_date(), str(e))
         sys.exit(1)

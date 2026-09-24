@@ -49,6 +49,9 @@ THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
 THS_7X24_PAGE_SIZE = 400
 THS_7X24_MAX_PAGES = int(_env("THS_7X24_MAX_PAGES", "5"))
 
+# ---------- 企业微信 webhook ----------
+WECOM_WEBHOOK_URL = _env("WECOM_WEBHOOK_URL")
+
 # 调试开关：跳过「东方财富早餐存在性」校验，强制跑全流程（仅用于手动验证）
 FORCE_RUN = _env("FORCE_RUN", "false").lower() in ("1", "true", "yes")
 
