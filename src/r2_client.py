@@ -41,3 +41,13 @@ def list_objects(prefix: str) -> list:
         for obj in page.get("Contents", []):
             keys.append(obj["Key"])
     return keys
+
+
+def presigned_url(key: str, expiry: int = 3600) -> str:
+    """生成预签名 GET URL（默认 1 小时有效）。"""
+    client = get_client()
+    return client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": config.R2_BUCKET_NAME, "Key": key},
+        ExpiresIn=expiry,
+    )

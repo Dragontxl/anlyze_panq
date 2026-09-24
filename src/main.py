@@ -17,15 +17,15 @@ import wecom
 
 
 def _wecom_success(cn_date_val: str, news_count: int, poster_count: int, r2_panq_key: str, r2_poster_key: str) -> None:
-    """成功推送：运行摘要 + R2 链接。"""
+    """成功推送：运行摘要 + R2 预签名链接。"""
     lines = [
         f"✅ 盘前纪要已生成 · {cn_date_val}",
         f"新闻事件: {news_count} 条",
         f"公告: {poster_count} 条",
     ]
     if r2_poster_key:
-        lines.append(f"[查看公告 CSV](https://{config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/{r2_poster_key})")
-    lines.append(f"[查看纪要](https://{config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/{r2_panq_key})")
+        lines.append(f"[查看公告 CSV]({r2_client.presigned_url(r2_poster_key)})")
+    lines.append(f"[查看纪要]({r2_client.presigned_url(r2_panq_key)})")
     wecom.send("\n".join(lines))
 
 
