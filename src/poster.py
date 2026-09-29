@@ -198,7 +198,7 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
     - page * page_size >= total_hits → 最后一页
     """
     all_announcements = []
-    seen_codes = set()
+    seen_links = set()
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     page = 1
@@ -229,11 +229,11 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
             for ann in announcements:
                 if not ann["日期"]:
                     continue
-                # 股票代码去重：同代码只保留第一条（含无代码条目，按空码处理亦只保留首条）
-                code = ann["股票代码"]
-                if code in seen_codes:
+                # 公告去重：按公告链接（art_code）去重，同代码的多条公告全部保留
+                link = ann["公告链接"]
+                if link and link in seen_links:
                     continue
-                seen_codes.add(code)
+                seen_links.add(link)
                 ann_dt = datetime.strptime(ann["日期"], "%Y-%m-%d")
                 if start_dt < ann_dt <= end_dt:
                     all_announcements.append(ann)
