@@ -96,17 +96,17 @@ def _find_first_link_with_keyword(url: str, keyword: str):
     return None
 
 
-# 东方财富「财经早餐」栏目（ccjdd）列表由 JS 动态加载，静态页抓不到标题，
-# 改为直连其数据接口（栏目 ID=344）。返回 JSONP。
+# 东方财富「财经早餐」栏目（czpnc）列表由 JS 动态加载，静态页抓不到标题，
+# 改为直连其数据接口（栏目 ID=1207）。返回 JSONP。
 _EASTMONEY_BREAKFAST_API = (
     "https://np-listapi.eastmoney.com/comm/web/getNewsByColumns"
-    "?client=web&biz=web_news_col&column=344&order=1&needInteractData=0"
+    "?client=web&biz=web_news_col&column=1207&order=1&needInteractData=0"
     "&page_index=1&page_size=30&req_trace={trace}&"
     "fields=code,showTime,title,mediaName,summary,image,url,uniqueUrl,Np_dst"
     "&types=1,20&callback=_emcb"
 )
 _EASTMONEY_BREAKFAST_HEADERS = dict(HEADERS)
-_EASTMONEY_BREAKFAST_HEADERS.update({"Referer": "https://finance.eastmoney.com/a/ccjdd.html"})
+_EASTMONEY_BREAKFAST_HEADERS.update({"Referer": "https://stock.eastmoney.com/a/czpnc.html"})
 
 
 def find_eastmoney_breakfast(cn_date: str):
