@@ -47,6 +47,28 @@ def _window_hits(reason: str, news_text: str, grams4: set) -> str | None:
     return best
 
 
+def _matched_reason(reason: str, window: str | None, loc_hit: str | None = None) -> str:
+    """抽取异动原因中与「本次命中概念」直接相关的语义片段，作为关注逻辑素材。
+
+    按概念分隔符（+ 、/ ；等）切分原因，仅保留含命中窗口 window 的片段
+    （3 字整词命中同样处理）；strong-loc 额外保留含新闻地域词的片段。
+    window 片段优先于地域片段，命中片段内保持原文顺序——即使命中概念不是
+    原因首词，也能把「本次新闻实际关注的角度」顶到最前，剔除与本次新闻
+    无关的并存概念（如完整原因里的"商业航天/固态电池"等）。
+    无法抽取任何片段时退回完整原因（如板块标签命中，无 reason 片段可截）。
+    """
+    segments = [s.strip() for s in re.split(r"[+/、；]+", reason or "") if s.strip()]
+    keep = []
+    for s in segments:
+        if window and window in s and s not in keep:
+            keep.append(s)
+    if loc_hit:
+        for s in segments:
+            if loc_hit in s and s not in keep:
+                keep.append(s)
+    return "，".join(keep) if keep else (reason or "")
+
+
 def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
     """构建强关联个股池，返回去重后的池（最多 YD_POOL_MAX 条，强候选优先）。
 
@@ -88,14 +110,17 @@ def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
         if window and not is_generic:
             entry["pool_type"] = "strong-entity"
             entry["match"] = window
+            entry["reason"] = _matched_reason(reason, window)
             strong.append(entry)
         elif window and loc_hit:
             entry["pool_type"] = "strong-loc"
             entry["match"] = f"{window}+{loc_hit}(地域)"
+            entry["reason"] = _matched_reason(reason, window, loc_hit)
             strong.append(entry)
         elif window:
             entry["pool_type"] = "weak-concept"
             entry["match"] = window
+            entry["reason"] = _matched_reason(reason, window)
             weak.append(entry)
         elif matched_sectors:
             blob = reason + "".join(row.get("labels", []))
@@ -103,6 +128,7 @@ def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
             if sec:
                 entry["pool_type"] = "weak-sector"
                 entry["match"] = sec
+                entry["reason"] = _matched_reason(reason, sec)
                 weak.append(entry)
 
     # 强候选按命中窗口长度降序（越长越具体），弱候选按库序
@@ -166,6 +192,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
 - 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」给出板块中容易大涨（尤其涨停）的个股；若梯队数据中无相关个股，则不列个股（严禁自行补充或联网检索）。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
+- 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
 
 # 强关联个股规则（置顶规则，优先级高于涨停梯队排序）
@@ -175,7 +202,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
   · weak-concept / weak-sector：仅概念/板块重合，供参考，不算强关联。
 - 新闻涉及特定主体（公司/项目/产品/指数）且池中个股与其有 参股/持股/供货/代理/中标/合作/收购 等直接关系 → 该股为该新闻「强关联股」。
 - 强关联股必须排在对应主题个股表的最前面（先于涨停梯队股）。
-- 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因为主。
+- 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因中的「命中片段」为主。
+- 关注逻辑溯源：个股表「关注逻辑」列只能写本次新闻实际命中的概念（个股关联池的 match 命中片段 / reason 中与 match 相关的片段），严禁照抄完整异动原因。reason 已剔除与本次新闻无关的并存概念；若 reason 内仍含无关概念（如商业航天、固态电池等），也不得写入关注逻辑。
+- 表题一致：某主题个股表下的每只股，其「关注逻辑」必须与该主题直接相关；命中概念≠异动原因首词时，以命中概念为准；若个股命中的概念与当前主题表不符，则该股不应出现在此表（写入其命中概念对应的主题表）。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
 
 # 正面/负面信息规则（第三段「公司与个股」）
