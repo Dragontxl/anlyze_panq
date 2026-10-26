@@ -242,6 +242,10 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
         text,
     )
 
+    # 文末固定追加 AI 免责声明（程序化追加，不交给模型生成，保证逐字稳定）
+    if config.PANQ_DISCLAIMER:
+        text = text.rstrip() + "\n\n" + config.PANQ_DISCLAIMER + "\n"
+
     out_path = os.path.join(out_dir, f"{date8}_analyz_panq.txt")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(text)
