@@ -49,6 +49,10 @@ THS_7X24_URL = "https://news.10jqka.com.cn/tapp/news/push/stock/"
 THS_7X24_PAGE_SIZE = 400
 THS_7X24_MAX_PAGES = int(_env("THS_7X24_MAX_PAGES", "5"))
 
+# 上一交易日 events 文档（公开 URL，补充"昨日调整/跌停"数据；从运行日前一天依次往前找）
+EVENTS_URL_TEMPLATE = _env("EVENTS_URL_TEMPLATE", "https://ashare.ldragon.xyz/events/{date8}_events.docx")
+EVENTS_LOOKBACK_DAYS = int(_env("EVENTS_LOOKBACK_DAYS", "7"))
+
 # ---------- 企业微信 webhook ----------
 WECOM_WEBHOOK_URL = _env("WECOM_WEBHOOK_URL")
 

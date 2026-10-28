@@ -53,6 +53,72 @@ def _get(url: str, headers=None, params=None, retries=3, timeout=15) -> requests
     raise RuntimeError(f"请求失败 {url}: {last}")
 
 
+def _docx_to_text(data: bytes) -> str:
+    """从 docx 字节流提取纯文本（按段落拼接，段落间换行）。"""
+    try:
+        from zipfile import ZipFile
+        import io
+        with ZipFile(io.BytesIO(data)) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    except Exception as e:  # noqa: BLE001
+        print(f"[FETCH] docx 读取失败: {e}")
+        return ""
+    paras = re.findall(r"<w:p[ >].*?</w:p>", xml, re.S)
+    lines = []
+    for p in paras:
+        texts = re.findall(r"<w:t[^>]*>(.*?)</w:t>", p, re.S)
+        line = "".join(texts).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _extract_limit_down(text: str) -> list:
+    """从 events 文本中提取跌停/触及跌停个股片段。
+
+    每行含多条记录（按「；」分隔，多带板块与个股），只保留含「跌停」的片段，
+    返回如「|机器人|正裕工业触及跌停，13:20封跌停」的条目；无跌停返回 []。
+    """
+    if not text:
+        return []
+    out, seen = [], set()
+    for line in text.splitlines():
+        for seg in line.split("；"):
+            seg = seg.strip()
+            if "跌停" not in seg or not seg:
+                continue
+            # 去重（同一时刻多板块合并行可能重复出现同只股）
+            if seg not in seen:
+                seen.add(seg)
+                out.append(seg)
+    return out
+
+
+def fetch_prev_events(date8: str) -> dict:
+    """从公开 URL 抓取上一交易日 events docx，返回 {"date8":.., "text":.., "limit_down":[...]}。
+
+    从 date8 前 1 天起依次往前尝试（最多 EVENTS_LOOKBACK_DAYS 天），命中即停；
+    全部失败或不含跌停则原样返回（默认空值），不阻断主流程。
+    """
+    from datetime import datetime, timedelta as _td
+    cur = datetime.strptime(date8, "%Y%m%d")
+    for days in range(1, config.EVENTS_LOOKBACK_DAYS + 1):
+        d = (cur - _td(days=days)).strftime("%Y%m%d")
+        url = config.EVENTS_URL_TEMPLATE.format(date8=d)
+        try:
+            r = _get(url, timeout=15)
+            if r.status_code != 200:
+                print(f"[FETCH] events {d} 不存在 (HTTP {r.status_code})，继续往前")
+                continue
+            text = _docx_to_text(r.content)
+            lds = _extract_limit_down(text)
+            print(f"[FETCH] events {d} 获取成功: 文本 {len(text)} 字符，跌停条目 {len(lds)} 条")
+            return {"date8": d, "text": text, "limit_down": lds}
+        except Exception as e:  # noqa: BLE001
+            print(f"[FETCH] events {d} 抓取失败: {e}")
+    return {"date8": "", "text": "", "limit_down": []}
+
+
 def extract_article(url: str) -> str:
     """抽取网页正文，优先 trafilatura，回退 BeautifulSoup。"""
     try:
@@ -297,6 +363,17 @@ def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
         if not force:
             print("[FETCH] 非 FORCE_RUN，跳过其余源抓取。")
             return result
+
+    # 1.5) 上一交易日 events 文档（昨日调整/跌停数据源；失败不阻断）
+    try:
+        events = fetch_prev_events(date8)
+        result["events"] = events
+        if events["text"]:
+            with open(os.path.join(raw_dir, "prev_events.txt"), "w", encoding="utf-8") as f:
+                f.write(events["text"])
+    except Exception as e:  # noqa: BLE001
+        print(f"[FETCH] events 文档抓取流程失败: {e}")
+        result["events"] = {"date8": "", "text": "", "limit_down": []}
 
     # 2) 财联社【早报】
     try:

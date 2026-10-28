@@ -152,11 +152,17 @@ def _build_news_text(events: list) -> str:
     return "\n\n".join(lines)
 
 
-def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: list = None, poster_data: list = None) -> str:
+def run(events: list, board_records: list, date8: str, out_dir: str,
+        yd_rows: list = None, poster_data: list = None,
+        events_limit_down: list = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
     cn_date = date_utils.cn_date_from_8(date8)
+
+    # 昨日 events 跌停清单（作为"昨日调整/风险提示"唯一数据源之一；无可省略）
+    events_ld = events_limit_down or []
+    events_ld_text = "\n".join(events_ld) if events_ld else "（无跌停记录）"
 
     # 按新闻筛选相关板块个股，降低 token 量
     relevant = boards.filter_by_news(board_records, news_text)
@@ -193,6 +199,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
 - 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」给出板块中容易大涨（尤其涨停）的个股；若梯队数据中无相关个股，则不列个股（严禁自行补充或联网检索）。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
+- 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
+- 模板数据禁用：模板示例（下方「模板示例」段）仅提供版式参考，其中的公司名、个股名、日期、涨跌数字均为历史示例，一律不得复用、不得当作当日事实写入纪要。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
 
 # 强关联个股规则（置顶规则，优先级高于涨停梯队排序）
@@ -223,6 +231,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str, yd_rows: li
 
 # 公告数据（东方财富公告 API，上个交易日15:00至当前的公司公告，含公告标题与类型）
 {poster_text}
+
+# 昨日个股异动（跌停/触及跌停，来自上一交易日 events 文档；"昨日调整明显方向/风险提示"唯一数据源）
+{events_ld_text}
 
 # 去重新闻（已跨源去重，每条标注首个信源）
 {news_text}

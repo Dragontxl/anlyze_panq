@@ -94,7 +94,11 @@ def main():
 
     # ④ 生成纪要（含异动原因库构建的强关联个股池）
     yd_rows = yd_reason.load()
-    out_path = generate.run(events, records, date8_val, out_dir, yd_rows=yd_rows, poster_data=poster_data)
+    events_ld = (fetch_result.get("events") or {}).get("limit_down") or []
+    out_path = generate.run(
+        events, records, date8_val, out_dir,
+        yd_rows=yd_rows, poster_data=poster_data, events_limit_down=events_ld,
+    )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
 
     print(f"==== 完成：{out_path} ====")
