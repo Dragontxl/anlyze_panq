@@ -55,6 +55,10 @@ THS_7X24_MAX_PAGES = int(_env("THS_7X24_MAX_PAGES", "5"))
 EVENTS_URL_TEMPLATE = _env("EVENTS_URL_TEMPLATE", "https://ashare.ldragon.xyz/events/{date8}_events.docx")
 EVENTS_LOOKBACK_DAYS = int(_env("EVENTS_LOOKBACK_DAYS", "7"))
 
+# 上一交易日收盘分析（公开 URL，提供真实指数/情绪数据）
+SHPAN_URL_TEMPLATE = _env("SHPAN_URL_TEMPLATE", "https://ashare.ldragon.xyz/shpan/{date8}_analyz_shpan.txt")
+SHPAN_CHARS = int(_env("SHPAN_CHARS", "3000"))
+
 # ---------- 企业微信 webhook ----------
 WECOM_WEBHOOK_URL = _env("WECOM_WEBHOOK_URL")
 

@@ -180,6 +180,69 @@ def _template_leaks(text: str, template: str) -> list:
     return leaks
 
 
+def _filter_company_rows(text: str, poster_data: list) -> tuple:
+    """删除第三段「公司与个股」中不在公告数据内的公司行，返回 (文本, 删除行数)。"""
+    names = {a.get("股票名称") for a in (poster_data or []) if a.get("股票名称")}
+    if not names:
+        return text, 0
+    out, dropped, in_sec = [], 0, False
+    for line in text.splitlines():
+        if line.strip().startswith("三、公司与个股"):
+            in_sec = True
+        elif line.strip().startswith("四、"):
+            in_sec = False
+        if in_sec and "\t" in line:
+            cols = [c.strip() for c in line.split("\t")]
+            if len(cols) >= 3 and cols[0] not in ("公司", "股票名称"):
+                if cols[0] not in names and not any(cols[0].startswith(n) or n.startswith(cols[0]) for n in names):
+                    print(f"[GEN][WARN] 第三段公司缺少公告依据，已删除: {cols[0]}")
+                    dropped += 1
+                    continue
+        out.append(line)
+    return "\n".join(out), dropped
+
+
+def _ensure_asia_section(text: str, market_text: str) -> str:
+    """第四段缺少日韩行情时，用真实行情数据自动补一条。"""
+    if not market_text or ("日经" in text and ("韩国" in text or "KOSPI" in text)):
+        return text
+    lines = market_text.splitlines()
+    try:
+        i = next(idx for idx, l in enumerate(lines) if "亚太市场今日开盘" in l)
+    except StopIteration:
+        return text
+    asia = [l.strip()[2:].strip() for l in lines[i + 1:] if l.strip().startswith("- ")]
+    if not asia:
+        return text
+
+    heads = [l for l in asia if "涨跌幅" in l]
+    title_parts = []
+    for h in heads:
+        name = h.split("：")[0]
+        m = re.search(r"涨跌幅([+-]?\d+\.\d+)%", h)
+        if m:
+            title_parts.append(f"{name}{'涨' if float(m.group(1)) >= 0 else '跌'}{abs(float(m.group(1))):.2f}%")
+    if not title_parts:
+        return text
+    body = "；".join(h.replace("涨跌幅", "涨跌幅") for h in heads)
+
+    block = text.splitlines()
+    start = next((idx for idx, l in enumerate(block) if l.strip().startswith("四、")), None)
+    if start is None:
+        return text
+    end = next((idx for idx, l in enumerate(block) if idx > start and l.strip().startswith("五、")), len(block))
+    seg = block[start:end]
+    numbers = [int(m.group(1)) for l in seg for m in [re.match(r"^\s*(\d+)\.", l)] if m]
+    num = (max(numbers) + 1) if numbers else 1
+    insert_at = end
+    while insert_at > start and not block[insert_at - 1].strip():
+        insert_at -= 1
+    new_lines = [f"{num}. 日韩股市：{'、'.join(title_parts)}", body, ""]
+    block[insert_at:insert_at] = new_lines
+    print("[GEN][WARN] 模型漏写日韩股市，已用实时行情补入第四段")
+    return "\n".join(block)
+
+
 def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
     """生成后事实自检：个股来源、跨主题重复、无依据的指数权重断言。仅告警。"""
     known = {r.get("stock_name") for r in board_records if r.get("stock_name")}
@@ -207,7 +270,8 @@ def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
 
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
-        events_limit_down: list = None, prev_trade_date: str = None) -> str:
+        events_limit_down: list = None, prev_trade_date: str = None,
+        market_text: str = "") -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
@@ -259,6 +323,10 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 新闻正文中夹带的历史数据（如「截至8月」「去年」「上月」「一季度」等早于时间窗的统计值）不得当作当日或最新数据引用，尤其不得写入「大势与宏观」「近期表现」；无法确认时点的数据一律不写。
 - 「板块梯队数据」的 trade_date 同样受限：只使用最近 {config.BOARDS_RECENT_DAYS} 个交易日内的记录。
 
+# 上一交易日与亚太市场数据（真实行情）
+- 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
+- 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
+
 # 分类与标注要求
 - 领域标签：宏观经济、行业政策、国际市场、公司个股、商品价格、国际股市等。
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
@@ -285,6 +353,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
 # 正面/负面信息规则（第三段「公司与个股」）
 - 「正面信息」和「负面/需关注信息」必须且只能使用「公告数据」中的真实公司公告，严禁使用「个股关联池」（异动原因库）中的内容。
+- 表格第一列的公司名必须出现在「公告数据」中；不在其中的公司（包括关联池里带「公告Q1增长」等历史异动原因的个股）一律不得写入本段。
+- 「公告数据」的公告标题已包含季度口径（如「前三季度」「第三季度」），照标题表述，不得改写为「一季度」等过期口径。
 - 公告数据格式：股票名称\t公告标题\t公告类型。从中筛选利好/利空事件填入表格。
 - 若公告数据为空，该段写"暂无重要公告"即可，切勿编造。
 
@@ -303,6 +373,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 昨日个股异动（跌停/触及跌停，来自上一交易日 events 文档；"昨日调整明显方向/风险提示"唯一数据源）
 {events_ld_text}
 
+# 上一交易日市场数据（真实行情：指数收盘、市场情绪、亚太市场开盘；大势与宏观/国际市场必须以此为准）
+{market_text or "（无数据）"}
+
 # 去重新闻（已跨源去重，每条标注首个信源）
 {news_text}
 
@@ -318,6 +391,14 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text, dropped = _drop_placeholder_lines(text)
     if dropped:
         print(f"[GEN][WARN] 已移除 {dropped} 行未替换的模板占位符")
+
+    # 第三段公司行必须来自公告数据（防止误用个股关联池历史原因）
+    text, dropped = _filter_company_rows(text, poster_data)
+    if dropped:
+        print(f"[GEN][WARN] 已移除 {dropped} 行无公告依据的公司行")
+
+    # 第四段日韩行情兜底
+    text = _ensure_asia_section(text, market_text)
 
     # 模板长句雷同自检（仅告警，不自动改写）
     leaks = _template_leaks(text, template)

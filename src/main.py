@@ -8,6 +8,7 @@ import date_utils
 import fetch
 import dedup
 import boards
+import market
 import poster
 import generate
 import yd_reason
@@ -68,6 +69,12 @@ def main():
     prev_day = date_utils.prev_trade_date(date8_val, trade_dates)
     print(f"[MAIN] 新闻时间窗起点: {prev_day} 15:00")
 
+    # ⓪.5 上一交易日收盘数据 + 亚太市场开盘行情（大势与宏观/国际市场唯一数据源）
+    market_data = market.run(prev_day)
+    if market_data["text"]:
+        with open(os.path.join(raw_dir, "market_prev.txt"), "w", encoding="utf-8") as f:
+            f.write(market_data["text"])
+
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
     fetch_result = fetch.run(date8_val, cn_date_val, raw_dir, force=config.FORCE_RUN,
                              prev_trade_date=prev_day)
@@ -104,7 +111,7 @@ def main():
     out_path = generate.run(
         events, records, date8_val, out_dir,
         yd_rows=yd_rows, poster_data=poster_data, events_limit_down=events_ld,
-        prev_trade_date=prev_day,
+        prev_trade_date=prev_day, market_text=market_data["text"],
     )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
 
