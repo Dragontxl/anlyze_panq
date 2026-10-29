@@ -297,7 +297,7 @@ def extract_gonggao(text: str) -> list:
 
 
 def fetch_ths_7x24(start_ts: int) -> list:
-    """抓取当日 00:00 起同花顺7×24快讯；失败则邮件告警并返回空列表。"""
+    """抓取 start_ts 起的同花顺7×24快讯；失败则邮件告警并返回空列表。"""
     items = []
     try:
         for page in range(1, config.THS_7X24_MAX_PAGES + 1):
@@ -342,11 +342,13 @@ def fetch_ths_7x24(start_ts: int) -> list:
     return items
 
 
-def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
+def run(date8: str, cn_date: str, raw_dir: str, force: bool = False,
+        prev_trade_date: str = None) -> dict:
     """执行全部抓取，原始内容落盘 raw_dir，返回各源文本/数据。
 
     force=True 时，即便未找到东方财富早餐（非交易日）也强制抓取其余源，
     用于本地/手动调试完整流水线。
+    prev_trade_date: 上一交易日 YYYYMMDD；新闻起始时间取其 15:00（收盘）。
     """
     os.makedirs(raw_dir, exist_ok=True)
     result = {}
@@ -422,8 +424,12 @@ def run(date8: str, cn_date: str, raw_dir: str, force: bool = False) -> dict:
         except Exception as e:  # noqa: BLE001
             print(f"[FETCH] 公司公告生成失败: {e}")
 
-    # 5) 同花顺 7×24（当日 00:00 起）
-    start_ts = date_utils.today_start_ts()
+    # 5) 同花顺 7×24（上一交易日 15:00 起）
+    if prev_trade_date:
+        start_ts = date_utils.ts_at_1500(prev_trade_date)
+        print(f"[FETCH] 7×24 起始时间: {prev_trade_date} 15:00")
+    else:
+        start_ts = date_utils.today_start_ts()
     ths_7x24 = fetch_ths_7x24(start_ts)
     result["ths_7x24"] = ths_7x24
     with open(os.path.join(raw_dir, "ths_7x24.json"), "w", encoding="utf-8") as f:

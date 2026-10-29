@@ -152,13 +152,74 @@ def _build_news_text(events: list) -> str:
     return "\n\n".join(lines)
 
 
+def _drop_placeholder_lines(text: str) -> tuple:
+    """移除含 <......> 占位符的行，返回 (清理后文本, 移除行数)。"""
+    out, dropped = [], 0
+    for line in text.splitlines():
+        if re.search(r"<[^>\n]{1,80}>", line):
+            dropped += 1
+            continue
+        out.append(line)
+    return "\n".join(out), dropped
+
+
+def _norm_sentence(s: str) -> str:
+    return re.sub(r"[\s\-–—]", "", s)
+
+
+def _template_leaks(text: str, template: str) -> list:
+    """找出输出中与模板逐字雷同的长句（≥15 个有效字符，跳过表头行）。"""
+    out_n = _norm_sentence(text)
+    leaks = []
+    for seg in re.split(r"[。；\n]", template):
+        if "\t" in seg:
+            continue
+        ns = _norm_sentence(seg)
+        if len(ns) >= 15 and ns in out_n:
+            leaks.append(seg.strip())
+    return leaks
+
+
+def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
+    """生成后事实自检：个股来源、跨主题重复、无依据的指数权重断言。仅告警。"""
+    known = {r.get("stock_name") for r in board_records if r.get("stock_name")}
+    known |= {r.get("stock_name") for r in (yd_rows or []) if r.get("stock_name")}
+
+    seen = {}
+    for line in text.splitlines():
+        cols = line.split("\t")
+        if len(cols) < 3:
+            continue
+        name, perf = cols[0].strip(), cols[1].strip()
+        if not name or name in ("股票名称", "公司") or not ("板（" in perf or "强关联" in perf):
+            continue
+        if known and name not in known:
+            print(f"[GEN][WARN] 个股未在板块梯队/异动原因库中: {name}")
+        seen.setdefault(name, []).append(perf)
+
+    dup = {n: v for n, v in seen.items() if len(v) > 1}
+    for n, v in dup.items():
+        print(f"[GEN][WARN] 个股跨主题重复出现: {n} × {len(v)}")
+
+    for m in re.finditer(r"[^。\n]*(?:纳入|计入)[^。\n]*(?:指数|综指|权重)[^。\n]*", text):
+        print(f"[GEN][WARN] 指数/权重类断言需人工核对: {m.group(0)[:80]}")
+
+
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
-        events_limit_down: list = None) -> str:
+        events_limit_down: list = None, prev_trade_date: str = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
     cn_date = date_utils.cn_date_from_8(date8)
+
+    # 新闻时间窗：[上一交易日 15:00, 现在]
+    if prev_trade_date:
+        window_text = (
+            f"{date_utils.cn_date_from_8(prev_trade_date)} 15:00（上一交易日收盘）至现在"
+        )
+    else:
+        window_text = f"{cn_date} 00:00 至现在"
 
     # 昨日 events 跌停清单（作为"昨日调整/风险提示"唯一数据源之一；无可省略）
     events_ld = events_limit_down or []
@@ -193,6 +254,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 本篇纪要的标题必须是「{cn_date} A股盘前纪要」，日期严禁使用其它任何日期。
 - 即使下方新闻中提及了其它日期（如次一交易日），标题与开篇日期也必须固定为 {cn_date}。
 
+# 新闻时效要求
+- 本纪要的新闻有效时间窗为：{window_text}，只能使用该时间窗内的新闻。
+- 新闻正文中夹带的历史数据（如「截至8月」「去年」「上月」「一季度」等早于时间窗的统计值）不得当作当日或最新数据引用，尤其不得写入「大势与宏观」「近期表现」；无法确认时点的数据一律不写。
+- 「板块梯队数据」的 trade_date 同样受限：只使用最近 {config.BOARDS_RECENT_DAYS} 个交易日内的记录。
+
 # 分类与标注要求
 - 领域标签：宏观经济、行业政策、国际市场、公司个股、商品价格、国际股市等。
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
@@ -200,7 +266,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
-- 模板数据禁用：模板示例（下方「模板示例」段）仅提供版式参考，其中的公司名、个股名、日期、涨跌数字均为历史示例，一律不得复用、不得当作当日事实写入纪要。
+- 模板骨架约束：模板示例中的 `<......>` 均为待填占位符，必须替换为当日真实内容；严禁把尖括号占位符本身、或占位符内的说明文字（如「取自当日新闻」）输出到纪要中。模板中的段落顺序与表格列名可以沿用，其余文字一律全新撰写。
+- 模板内容禁用：模板示例（下方「模板示例」段）仅提供版式参考，不得逐句复用其表述；任何与模板长句雷同的句子都视为错误。
+- 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
 
 # 强关联个股规则（置顶规则，优先级高于涨停梯队排序）
@@ -223,7 +291,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 模板示例（严格参照其结构与风格，仅参考版式，不要照搬其日期与内容）
 {template}
 
-# 板块梯队数据（JSON，含近 20 交易日活跃涨停个股，供你关联个股使用）
+# 板块梯队数据（JSON，仅含最近 {config.BOARDS_RECENT_DAYS} 个交易日的活跃涨停个股，供你关联个股使用）
 {boards_json}
 
 # 个股关联池（异动原因库，命中当日新闻；reason 为其历史异动原因，labels 为概念标签）
@@ -245,6 +313,21 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         {"role": "user", "content": user},
     ]
     text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=65500, retries=3)
+
+    # 占位符泄漏清理：删除含 <......> 占位符的行（模板占位未被替换时）
+    text, dropped = _drop_placeholder_lines(text)
+    if dropped:
+        print(f"[GEN][WARN] 已移除 {dropped} 行未替换的模板占位符")
+
+    # 模板长句雷同自检（仅告警，不自动改写）
+    leaks = _template_leaks(text, template)
+    if leaks:
+        print(f"[GEN][WARN] 与模板雷同的长句 {len(leaks)} 处：")
+        for s in leaks:
+            print(f"  - {s[:80]}")
+
+    # 事实自检（个股来源 / 跨主题重复 / 指数权重断言）
+    _fact_check(text, board_records, yd_rows or [])
 
     # 强制规范化标题日期：无论模型输出何种日期，统一为运行日
     text = re.sub(

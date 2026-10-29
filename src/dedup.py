@@ -76,13 +76,19 @@ def _fallback(fetch_result: dict) -> list:
     return events
 
 
-def run(fetch_result: dict, date8: str, out_dir: str) -> list:
+def run(fetch_result: dict, date8: str, out_dir: str, prev_trade_date: str = None) -> list:
     os.makedirs(out_dir, exist_ok=True)
     source_blocks = _build_source_blocks(fetch_result)
+    if prev_trade_date:
+        window = f"{prev_trade_date[4:6]}月{prev_trade_date[6:8]}日 15:00（上一交易日收盘）至现在"
+    else:
+        window = f"{date8[4:6]}月{date8[6:8]}日 00:00 至现在"
 
     prompt = (
         "你是财经新闻编辑。下面是一组来自多个信源的盘前资讯，每个信源用【信源: xxx】标注，"
         "信源优先级为：东方财富财经早餐 > 财联社早报 > 第一财经盘前必读 > 同花顺早盘 > 同花顺7×24。\n\n"
+        f"本次资讯的有效时间窗为：{window}。只保留该时间窗内的资讯；明显早于该时间窗的历史回顾、"
+        "旧数据（如「截至上月」「去年」等）不要作为独立事件输出。\n\n"
         "请进行事件级去重：若多条内容描述的是同一件事（信源不同、表述不同但指向同一事件），"
         "只保留「首个信源」（即在报道了该事件的信源中优先级最高的那个信源）的版本，其余丢弃。\n"
         "输出去重后的有序事件列表，使用如下 JSON 数组格式（可用 ```json 代码块包裹，也可以直接输出数组）：\n"

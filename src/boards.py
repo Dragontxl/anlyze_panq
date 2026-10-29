@@ -9,6 +9,26 @@ import config
 import r2_client
 
 
+def list_trade_dates() -> list:
+    """列举 R2 boardstidui/ 下所有交易日（YYYYMMDD，升序）。失败时返回空列表。"""
+    try:
+        keys = r2_client.list_objects(config.BOARDSTIDUI_PREFIX)
+    except Exception as e:  # noqa: BLE001
+        print(f"[BOARDS] 列举交易日失败: {e}")
+        return []
+    dates = {_parse_date_from_key(k) for k in keys}
+    return sorted(d for d in dates if d)
+
+
+def _recent_cutoff(records: list, days: int) -> str:
+    """返回最近 days 个交易日中最早一天的日期（用于裁剪过期板块记录）。"""
+    dates = sorted({r["trade_date"] for r in records if r.get("trade_date")}, reverse=True)
+    if not dates:
+        return ""
+    days = max(1, days or 1)
+    return dates[min(days, len(dates)) - 1]
+
+
 def _parse_date_from_key(key: str):
     m = re.search(r"(\d{8})_boards_tidui\.xlsx", key)
     return m.group(1) if m else None
@@ -191,7 +211,12 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
 
 def filter_by_news(records: list, news_text: str) -> list:
     """按新闻内容筛选相关板块个股；无匹配则返回最近一个交易日的全部。
-    返回结果已按板块做「跨日去重 + 强度 Top-N」收敛，控制 token 体量。"""
+    「近期表现」仅保留最近 BOARDS_RECENT_DAYS 个交易日，再按板块做「跨日去重 + 强度 Top-N」。"""
+    cutoff = _recent_cutoff(records, config.BOARDS_RECENT_DAYS)
+    if cutoff:
+        fresh = [r for r in records if (r.get("trade_date") or "") >= cutoff]
+        if fresh:
+            records = fresh
     sectors = {r["sector"] for r in records if r.get("sector")}
     matched = set()
     for s in sectors:

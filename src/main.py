@@ -63,8 +63,14 @@ def main():
     os.makedirs(poster_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
 
+    # ⓪ 交易日历（R2 boardstidui 文件日期）→ 上一交易日，用于新闻时间窗 [上一交易日15:00, now]
+    trade_dates = boards.list_trade_dates()
+    prev_day = date_utils.prev_trade_date(date8_val, trade_dates)
+    print(f"[MAIN] 新闻时间窗起点: {prev_day} 15:00")
+
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
-    fetch_result = fetch.run(date8_val, cn_date_val, raw_dir, force=config.FORCE_RUN)
+    fetch_result = fetch.run(date8_val, cn_date_val, raw_dir, force=config.FORCE_RUN,
+                             prev_trade_date=prev_day)
     if not fetch_result.get("breakfast_found"):
         if config.FORCE_RUN:
             print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，但 FORCE_RUN 已启用，强制继续全流程。")
@@ -75,7 +81,7 @@ def main():
     _upload_dir(raw_dir, f"{config.PQIAN_PREFIX}raw/{date8_val}/")
 
     # ② 跨源去重
-    events = dedup.run(fetch_result, date8_val, dedup_dir)
+    events = dedup.run(fetch_result, date8_val, dedup_dir, prev_trade_date=prev_day)
     r2_client.upload_file(
         os.path.join(dedup_dir, "news_dedup.json"),
         f"{config.PQIAN_PREFIX}dedup/{date8_val}/news_dedup.json",
@@ -98,6 +104,7 @@ def main():
     out_path = generate.run(
         events, records, date8_val, out_dir,
         yd_rows=yd_rows, poster_data=poster_data, events_limit_down=events_ld,
+        prev_trade_date=prev_day,
     )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
 

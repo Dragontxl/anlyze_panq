@@ -33,6 +33,8 @@ BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "7"))
 # 异动原因库（强关联个股池）
 YD_REASON_KEY = "yd_reason/yd_reason.csv"
 YD_POOL_MAX = int(_env("YD_POOL_MAX", "300"))
+# 板块梯队「近期表现」仅保留最近 N 个交易日
+BOARDS_RECENT_DAYS = int(_env("BOARDS_RECENT_DAYS", "5"))
 
 # ---------- 邮件告警 ----------
 ALERT_SMTP_HOST = _env("ALERT_SMTP_HOST", "smtp.163.com")
