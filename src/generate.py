@@ -268,6 +268,27 @@ def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
         print(f"[GEN][WARN] 指数/权重类断言需人工核对: {m.group(0)[:80]}")
 
 
+def _sanitize_advice_words(text: str) -> tuple:
+    """统一「策略见解」标题并清除「建议/推荐」等投资建议字样，返回 (文本, 替换次数)。"""
+    origin = text
+    text = text.replace("核心策略", "策略见解")
+    text = text.replace("盘前总结与配置建议", "盘前总结与策略见解")
+    text = text.replace("建议投资者", "投资者可")
+    text = text.replace("建议关注", "关注")
+    text = text.replace("推荐关注", "关注")
+    text = text.replace("建议：", "思路：")
+    text = text.replace("建议:", "思路：")
+    text = text.replace("建议", "")
+    text = text.replace("推荐", "")
+    text = re.sub(r"[，,]\s*[。；]", "。", text)
+    text = re.sub(r"[，,]{2,}", "，", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    changed = len(re.findall(r"建议|推荐|核心策略", origin))
+    if changed:
+        print(f"[GEN][WARN] 清除投资建议类措辞 {changed} 处（建议/推荐/核心策略）")
+    return text, changed
+
+
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
         events_limit_down: list = None, prev_trade_date: str = None,
@@ -326,6 +347,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 上一交易日与亚太市场数据（真实行情）
 - 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
 - 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
+
+# 用词与合规要求
+- 全文禁止出现「建议」「推荐」以及「建议投资者」「建议关注」等字样，不得向读者给出任何投资操作指令。
+- 第七段结尾统一使用「策略见解：」作为标题（不得写「核心策略」），只陈述市场逻辑、观察思路与仓位节奏，语气为客观陈述。
+- 需要表达方向偏好时，用「关注」「观察」「留意」等中性表述，替代「建议买入/建议配置」这类措辞。
 
 # 分类与标注要求
 - 领域标签：宏观经济、行业政策、国际市场、公司个股、商品价格、国际股市等。
@@ -399,6 +425,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
+
+    # 统一「策略见解」标题并清除投资建议类措辞
+    text, _ = _sanitize_advice_words(text)
 
     # 模板长句雷同自检（仅告警，不自动改写）
     leaks = _template_leaks(text, template)
