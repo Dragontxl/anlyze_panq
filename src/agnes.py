@@ -1,10 +1,77 @@
 """模型调用封装：优先 Google Gemini，失败回退 Agnes hub（OpenAI 兼容）。"""
+import contextlib
 import json
+import signal
 import time
 
 import requests
 
 import config
+
+
+class ModelTimeout(Exception):
+    """单次模型调用超过总时限（墙钟硬超时），由调用方决定降级或失败。"""
+
+
+_DEADLINE_DEPTH = 0
+
+
+@contextlib.contextmanager
+def _deadline(seconds: float):
+    """给一段模型调用设置墙钟硬超时（Unix 主线程生效，Windows 自动跳过）。
+
+    google-genai 的 httpx 客户端默认 timeout=None（不设读超时），上游连接一旦挂死
+    就会永久阻塞，最终只能等 GitHub Actions 的 job 超时强杀（日志缓冲区一并丢失）。
+    这里加一层兜底：超时抛 ModelTimeout，让上层回退 Agnes 或启发式降级。
+    """
+    global _DEADLINE_DEPTH
+    if _DEADLINE_DEPTH or not seconds or not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _raise(signum, frame):  # noqa: ARG001
+        raise ModelTimeout(f"模型调用超过 {seconds:.0f} 秒硬超时")
+
+    try:
+        old_handler = signal.signal(signal.SIGALRM, _raise)
+    except ValueError:  # 非主线程无法安装信号处理器，退化为仅靠网络层超时
+        yield
+        return
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    _DEADLINE_DEPTH += 1
+    try:
+        yield
+    finally:
+        _DEADLINE_DEPTH -= 1
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old_handler)
+
+
+_TIMEOUT_TYPES = {
+    "TimeoutException", "ReadTimeout", "ConnectTimeout", "WriteTimeout",
+    "PoolTimeout", "Timeout", "DeadlineExceeded",
+}
+
+
+def _is_timeout(err: BaseException) -> bool:
+    """判断异常是否为超时/连接挂死类型（这类重试无意义，直接降级）。
+
+    httpx/httpx2 的 ReadTimeout 等异常 str() 常为空串，不能只靠文本匹配，
+    因此同时检查异常类名与 __cause__/__context__ 链。
+    """
+    seen = set()
+    cur = err
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, ModelTimeout)):
+            return True
+        if {c.__name__ for c in type(cur).__mro__} & _TIMEOUT_TYPES:
+            return True
+        msg = str(cur).lower()
+        if "timeout" in msg or "timed out" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 # ---------- Google Gemini（优先，使用官方 google-genai SDK） ----------
@@ -29,7 +96,15 @@ def _gemini_chat(
     except ImportError as e:  # noqa: BLE001
         raise RuntimeError(f"未安装 google-genai: {e}")
 
-    client = genai.Client(api_key=config.GEMINI_API_KEY)
+    client_kwargs = {"api_key": config.GEMINI_API_KEY}
+    if config.GEMINI_TIMEOUT_MS:
+        # 关键：不显式给 timeout 时 httpx 为 None，读操作将无限等待
+        client_kwargs["http_options"] = types.HttpOptions(timeout=config.GEMINI_TIMEOUT_MS)
+    client = genai.Client(**client_kwargs)
+    print(
+        f"[GEMINI] 调用模型 {config.GEMINI_MODEL}（单次超时 {config.GEMINI_TIMEOUT_MS}ms）",
+        flush=True,
+    )
 
     sys_text = None
     contents = []
@@ -64,17 +139,22 @@ def _gemini_chat(
             text = getattr(resp, "text", None) or ""
             if not text or not text.strip():
                 raise RuntimeError("返回内容为空")
-            print(f"[GEMINI] 调用成功 (模型: {config.GEMINI_MODEL})")
+            print(f"[GEMINI] 调用成功 (模型: {config.GEMINI_MODEL})", flush=True)
             return text
+        except ModelTimeout:
+            raise
         except Exception as e:  # noqa: BLE001
             last_err = e
             msg = str(e)
             # 429/额度耗尽：当日配额已用完，重试无意义，直接抛出让上层回退 Agnes
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower():
                 _GEMINI_EXHAUSTED = True
-                print(f"[GEMINI] 额度耗尽(429)，将回退 Agnes hub: {e}")
+                print(f"[GEMINI] 额度耗尽(429)，将回退 Agnes hub: {e}", flush=True)
                 raise
-            print(f"[GEMINI] 调用失败(第{attempt}次): {e}")
+            print(f"[GEMINI] 调用失败(第{attempt}次): {e}", flush=True)
+            if _is_timeout(e):
+                print("[GEMINI] 判定为超时/连接挂死，停止重试并回退", flush=True)
+                break
             time.sleep(3 * attempt)
     raise RuntimeError(f"Gemini 调用失败: {last_err}")
 
@@ -117,9 +197,14 @@ def _agnes_hub_chat(
             if not content or not content.strip():
                 raise RuntimeError(f"返回内容为空 (HTTP {resp.status_code})")
             return content
+        except ModelTimeout:
+            raise
         except Exception as e:  # noqa: BLE001
             last_err = e
-            print(f"[AGNES] 调用失败(第{attempt}次): {e}")
+            print(f"[AGNES] 调用失败(第{attempt}次): {e}", flush=True)
+            if _is_timeout(e):
+                print("[AGNES] 判定为超时/连接挂死，停止重试", flush=True)
+                break
             time.sleep(3 * attempt)
     raise RuntimeError(f"Agnes 调用失败: {last_err}")
 
@@ -130,15 +215,20 @@ def agnes_chat(
     max_tokens: int = 65500,
     retries: int = 3,
     json_mode: bool = False,
+    budget_sec: float = None,
 ) -> str:
-    """优先 Gemini；未配置或失败后回退 Agnes hub。"""
-    if config.GEMINI_API_KEY:
-        try:
-            # 优先模型给更多重试，以挺过 Gemini 的瞬时 503 限流
-            return _gemini_chat(messages, temperature, max_tokens, retries + 2, json_mode)
-        except Exception as e:  # noqa: BLE001
-            print(f"[AGNES] Gemini 主模型失败，回退 Agnes hub: {e}")
-    return _agnes_hub_chat(messages, temperature, max_tokens, retries, json_mode)
+    """优先 Gemini；未配置或失败后回退 Agnes hub。整体带墙钟硬超时。"""
+    budget = config.MODEL_CALL_BUDGET_SEC if budget_sec is None else budget_sec
+    with _deadline(budget):
+        if config.GEMINI_API_KEY:
+            try:
+                # 优先模型给更多重试，以挺过 Gemini 的瞬时 503 限流
+                return _gemini_chat(messages, temperature, max_tokens, retries + 2, json_mode)
+            except ModelTimeout:
+                raise
+            except Exception as e:  # noqa: BLE001
+                print(f"[AGNES] Gemini 主模型失败，回退 Agnes hub: {e}", flush=True)
+        return _agnes_hub_chat(messages, temperature, max_tokens, retries, json_mode)
 
 
 def agnes_chat_json(messages: list, max_tokens: int = 16000, retries: int = 3) -> object:
@@ -147,11 +237,16 @@ def agnes_chat_json(messages: list, max_tokens: int = 16000, retries: int = 3) -
     若首次输出不是合法 JSON，会让模型做「自我修复」：把错误原文退回，
     仅要求返回修正后的合法 JSON，再解析一次，提升结构化场景的鲁棒性。
     """
+    with _deadline(config.MODEL_JSON_BUDGET_SEC):
+        return _agnes_chat_json(messages, max_tokens, retries)
+
+
+def _agnes_chat_json(messages: list, max_tokens: int, retries: int) -> object:
     text = agnes_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries, json_mode=True)
     try:
         return _extract_json(text)
     except Exception as first_err:  # noqa: BLE001
-        print(f"[MODEL] JSON 解析失败，尝试自我修复: {first_err}")
+        print(f"[MODEL] JSON 解析失败，尝试自我修复: {first_err}", flush=True)
         if "未找到 JSON" in str(first_err):
             # 模型根本没输出 JSON：用强化指令重跑原任务，而非“修正”一段不存在的 JSON
             reinforce = list(messages) + [
@@ -161,8 +256,10 @@ def agnes_chat_json(messages: list, max_tokens: int = 16000, retries: int = 3) -
             try:
                 fixed = agnes_chat(reinforce, temperature=0.0, max_tokens=max_tokens, retries=2, json_mode=True)
                 return _extract_json(fixed)
+            except ModelTimeout:
+                raise
             except Exception as e:  # noqa: BLE001
-                print(f"[MODEL] 强化重跑仍失败: {e}")
+                print(f"[MODEL] 强化重跑仍失败: {e}", flush=True)
         else:
             # 有 JSON 但语法错误：退回让模型修正
             repair_msgs = [
@@ -172,13 +269,17 @@ def agnes_chat_json(messages: list, max_tokens: int = 16000, retries: int = 3) -
             try:
                 fixed = agnes_chat(repair_msgs, temperature=0.0, max_tokens=max_tokens, retries=2, json_mode=True)
                 return _extract_json(fixed)
+            except ModelTimeout:
+                raise
             except Exception as e:  # noqa: BLE001
-                print(f"[MODEL] 语法修复仍失败: {e}")
+                print(f"[MODEL] 语法修复仍失败: {e}", flush=True)
         # Gemini 多次仍产出不了合法 JSON → 跨模型回退 Agnes hub 重新生成一次
-        print("[MODEL] Gemini 多次未能产出合法 JSON，回退 Agnes hub 重新生成")
+        print("[MODEL] Gemini 多次未能产出合法 JSON，回退 Agnes hub 重新生成", flush=True)
         try:
             fixed = _agnes_hub_chat(messages, temperature=0.0, max_tokens=max_tokens, retries=retries, json_mode=True)
             return _extract_json(fixed)
+        except ModelTimeout:
+            raise
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f"JSON 解析/修复失败: {e}")
 

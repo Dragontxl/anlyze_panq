@@ -22,6 +22,20 @@
 - 任意单源抓取失败 → 同样发邮件告警，**不在纪要标注**。
 - 流程致命失败 → 发邮件告警并 `exit 1`。
 
+## 超时与容错
+
+模型调用是整条流水线最容易挂死的一环，目前有三层防护：
+
+| 层级 | 机制 | 默认值 | 可调环境变量 |
+|---|---|---|---|
+| 单次请求 | `google-genai` 显式 `HttpOptions.timeout`（不设时 httpx 为 `None`，读操作永不超时） | 180000 ms | `GEMINI_TIMEOUT_MS` |
+| 一次生成 | 墙钟硬超时（Unix 主线程 `SIGALRM`），超时抛 `ModelTimeout` 并直接降级 | 480 s | `MODEL_CALL_BUDGET_SEC` |
+| 结构化 JSON（去重） | 同上，覆盖自我修复/跨模型重试全过程 | 600 s | `MODEL_JSON_BUDGET_SEC` |
+
+- 超时/连接挂死**不再重试**，立即回退 Agnes hub；Agnes 也失败则去重走启发式降级（按信源保留），保证产物必定落盘。
+- SMTP 发送带 `timeout`（默认 15 s，`ALERT_SMTP_TIMEOUT`），告警不会拖住进程退出。
+- workflow 设置 `PYTHONUNBUFFERED=1` 且用 `python -u` 运行：日志实时刷出，任务被强杀时不会丢缓冲区（2026-11-13 故障即因此无法定位）。
+
 ## 部署
 
 1. 将本仓库推送到 GitHub。

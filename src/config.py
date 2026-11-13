@@ -16,6 +16,15 @@ AGNES_TIMEOUT = int(_env("AGNES_TIMEOUT", "180"))
 GEMINI_API_KEY = _env("GEMINI_API_KEY")
 GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-3.6-flash")  # 请按实际可用模型名设置 Secret
 GEMINI_BASE_URL = _env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+# 单次 Gemini 请求超时（毫秒）。google-genai 默认 timeout=None，即永不超时，
+# 上游连接挂死时会永久阻塞并拖到 GitHub Actions 的 job 超时。
+GEMINI_TIMEOUT_MS = int(_env("GEMINI_TIMEOUT_MS", "180000") or 180000)
+
+# ---------- 模型调用总时限（秒，墙钟硬超时） ----------
+# 单次普通生成（如纪要正文）的总预算
+MODEL_CALL_BUDGET_SEC = float(_env("MODEL_CALL_BUDGET_SEC", "480") or 480)
+# 结构化 JSON 生成（去重）的总预算，含自我修复/跨模型重试
+MODEL_JSON_BUDGET_SEC = float(_env("MODEL_JSON_BUDGET_SEC", "600") or 600)
 
 # ---------- Cloudflare R2 ----------
 R2_ACCOUNT_ID = _env("R2_ACCOUNT_ID")
@@ -36,12 +45,17 @@ YD_POOL_MAX = int(_env("YD_POOL_MAX", "300"))
 # 板块梯队「近期表现」仅保留最近 N 个交易日
 BOARDS_RECENT_DAYS = int(_env("BOARDS_RECENT_DAYS", "5"))
 
+# 去重阶段最多取多少条同花顺 7×24 快讯（越多单次模型调用越慢，超时风险越高）
+DEDUP_MAX_7X24 = int(_env("DEDUP_MAX_7X24", "400"))
+
 # ---------- 邮件告警 ----------
 ALERT_SMTP_HOST = _env("ALERT_SMTP_HOST", "smtp.163.com")
 ALERT_SMTP_PORT = int(_env("ALERT_SMTP_PORT", "465"))
 ALERT_SMTP_USER = _env("ALERT_SMTP_USER", "REDACTED")
 ALERT_SMTP_PASS = _env("ALERT_SMTP_PASS")
 ALERT_TO = _env("ALERT_TO", "REDACTED")
+# SMTP 连接/读写超时（秒），避免告警发送挂死拖住进程退出
+ALERT_SMTP_TIMEOUT = int(_env("ALERT_SMTP_TIMEOUT", "15"))
 
 # 同花顺 single_kline（公告日期判定）
 THS_FUYAO_AUTH = _env("THS_FUYAO_AUTH", "")

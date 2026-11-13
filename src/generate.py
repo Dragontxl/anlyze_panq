@@ -411,7 +411,12 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
+    print(
+        f"[GEN] 送入模型: 提示词 {len(system) + len(user)} 字符，硬超时 {config.MODEL_CALL_BUDGET_SEC:.0f}s",
+        flush=True,
+    )
     text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=65500, retries=3)
+    print(f"[GEN] 模型返回 {len(text or '')} 字符", flush=True)
 
     # 占位符泄漏清理：删除含 <......> 占位符的行（模板占位未被替换时）
     text, dropped = _drop_placeholder_lines(text)

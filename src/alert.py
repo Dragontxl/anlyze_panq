@@ -19,7 +19,12 @@ def send_alert(subject: str, body: str) -> None:
         msg["To"] = config.ALERT_TO
 
         ctx = ssl.create_default_context()
-        with smtplib.SMTP_SSL(config.ALERT_SMTP_HOST, config.ALERT_SMTP_PORT, context=ctx) as server:
+        with smtplib.SMTP_SSL(
+            config.ALERT_SMTP_HOST,
+            config.ALERT_SMTP_PORT,
+            context=ctx,
+            timeout=config.ALERT_SMTP_TIMEOUT,
+        ) as server:
             server.login(config.ALERT_SMTP_USER, config.ALERT_SMTP_PASS)
             server.send_message(msg)
         print(f"[ALERT] 已发送告警邮件 -> {config.ALERT_TO}: {subject}")

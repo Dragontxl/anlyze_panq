@@ -1,6 +1,7 @@
 """主流程编排：日期校验 → 多源抓取 → 去重 → 板块合并 → 公告爬取 → 生成纪要 → 上传 R2。"""
 import os
 import sys
+import time
 import traceback
 
 import config
@@ -47,10 +48,20 @@ def _upload_dir(local_dir: str, r2_prefix: str):
             r2_client.upload_file(local_path, f"{r2_prefix}{rel}")
 
 
+def _stage(name: str, t0: float = None) -> float:
+    """打印阶段进度。必须 flush：GitHub Actions 下 stdout 走管道，
+    默认块缓冲，进程被 SIGKILL 时缓冲区内容全部丢失（此前定位失败的痛点）。"""
+    if t0 is None:
+        print(f"[MAIN] >> 开始: {name}", flush=True)
+        return time.time()
+    print(f"[MAIN] OK 完成: {name}（{time.time() - t0:.1f}s）", flush=True)
+    return time.time()
+
+
 def main():
     date8_val = date_utils.date8()
     cn_date_val = date_utils.cn_date()
-    print(f"==== 盘前纪要生成 运行日期: {date8_val} ({cn_date_val}) ====")
+    print(f"==== 盘前纪要生成 运行日期: {date8_val} ({cn_date_val}) ====", flush=True)
 
     base = config.WORKSPACE_ROOT
     raw_dir = os.path.join(base, "pqian", "raw", date8_val)
@@ -65,47 +76,62 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     # ⓪ 交易日历（R2 boardstidui 文件日期）→ 上一交易日，用于新闻时间窗 [上一交易日15:00, now]
+    t0 = _stage("交易日历")
     trade_dates = boards.list_trade_dates()
     prev_day = date_utils.prev_trade_date(date8_val, trade_dates)
-    print(f"[MAIN] 新闻时间窗起点: {prev_day} 15:00")
+    print(f"[MAIN] 新闻时间窗起点: {prev_day} 15:00", flush=True)
+    _stage("交易日历", t0)
 
     # ⓪.5 上一交易日收盘数据 + 亚太市场开盘行情（大势与宏观/国际市场唯一数据源）
+    t0 = _stage("上一交易日行情")
     market_data = market.run(prev_day)
     if market_data["text"]:
         with open(os.path.join(raw_dir, "market_prev.txt"), "w", encoding="utf-8") as f:
             f.write(market_data["text"])
+    _stage("上一交易日行情", t0)
 
     # ① 多源抓取（东方财富早餐存在性 = 交易日判定）
+    t0 = _stage("多源抓取")
     fetch_result = fetch.run(date8_val, cn_date_val, raw_dir, force=config.FORCE_RUN,
                              prev_trade_date=prev_day)
+    _stage("多源抓取", t0)
     if not fetch_result.get("breakfast_found"):
         if config.FORCE_RUN:
-            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，但 FORCE_RUN 已启用，强制继续全流程。")
+            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，但 FORCE_RUN 已启用，强制继续全流程。", flush=True)
         else:
-            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，判定为非交易日，正常退出。")
+            print(f"[MAIN] 未找到「东方财富财经早餐 {cn_date_val}」，判定为非交易日，正常退出。", flush=True)
             return 0
     # 上传原始抓取
+    t0 = _stage("上传原始数据")
     _upload_dir(raw_dir, f"{config.PQIAN_PREFIX}raw/{date8_val}/")
+    _stage("上传原始数据", t0)
 
     # ② 跨源去重
+    t0 = _stage("跨源去重")
     events = dedup.run(fetch_result, date8_val, dedup_dir, prev_trade_date=prev_day)
     r2_client.upload_file(
         os.path.join(dedup_dir, "news_dedup.json"),
         f"{config.PQIAN_PREFIX}dedup/{date8_val}/news_dedup.json",
     )
+    _stage("跨源去重", t0)
 
     # ③ 板块梯队合并（R2 列举 + 合并 + 上传）
+    t0 = _stage("板块梯队")
     records = boards.run(date8_val, boards_dir)
+    _stage("板块梯队", t0)
 
     # ③.5 公告爬取（独立存储，不进纪要）
+    t0 = _stage("公告爬取")
     poster_data = poster.run(date8_val, cn_date_val, poster_dir)
     if poster_data:
         r2_client.upload_file(
             os.path.join(poster_dir, f"{date8_val}_poster.csv"),
             f"poster/{date8_val}_poster.csv",
         )
+    _stage("公告爬取", t0)
 
     # ④ 生成纪要（含异动原因库构建的强关联个股池）
+    t0 = _stage("生成纪要")
     yd_rows = yd_reason.load()
     events_ld = (fetch_result.get("events") or {}).get("limit_down") or []
     out_path = generate.run(
@@ -114,8 +140,9 @@ def main():
         prev_trade_date=prev_day, market_text=market_data["text"],
     )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
+    _stage("生成纪要", t0)
 
-    print(f"==== 完成：{out_path} ====")
+    print(f"==== 完成：{out_path} ====", flush=True)
     r2_poster_key = f"poster/{date8_val}_poster.csv" if poster_data else ""
     _wecom_success(
         cn_date_val, len(events), len(poster_data or []),

@@ -5,6 +5,7 @@ import re
 
 import agnes
 import alert
+import config
 import date_utils
 
 # 信源优先级（越小越优先，作为「首个信源」判定依据）
@@ -18,7 +19,7 @@ SOURCE_ORDER = [
 
 
 # 7×24 仅保留最近若干条（Gemini 1M 上下文，放宽上限以保留更完整素材）
-MAX_7X24_FOR_DEDUP = 400
+MAX_7X24_FOR_DEDUP = config.DEDUP_MAX_7X24
 MAX_LINE_LEN = 300
 MAX_BLOCK_CHARS = 20000  # 单源文本最大字符，超出截断
 
@@ -107,6 +108,11 @@ def run(fetch_result: dict, date8: str, out_dir: str, prev_trade_date: str = Non
     ]
 
     try:
+        print(
+            f"[DEDUP] 送入模型素材: {len(source_blocks)} 字符（7×24 {min(len(fetch_result.get('ths_7x24') or []), MAX_7X24_FOR_DEDUP)} 条），"
+            f"硬超时 {config.MODEL_JSON_BUDGET_SEC:.0f}s",
+            flush=True,
+        )
         events = agnes.agnes_chat_json(messages, max_tokens=16000, retries=3)
         if not isinstance(events, list):
             raise ValueError("模型返回非列表（JSON 顶层非数组）")
@@ -119,9 +125,9 @@ def run(fetch_result: dict, date8: str, out_dir: str, prev_trade_date: str = Non
                 "summary": e.get("summary", ""),
                 "detail": e.get("detail", ""),
             })
-        print(f"[DEDUP] 跨源去重完成，事件数: {len(norm)}")
+        print(f"[DEDUP] 跨源去重完成，事件数: {len(norm)}", flush=True)
     except Exception as e:  # noqa: BLE001
-        print(f"[DEDUP] 跨源去重失败，启用启发式降级: {e}")
+        print(f"[DEDUP][WARN] 跨源去重失败（{type(e).__name__}），启用启发式降级: {e}", flush=True)
         norm = _fallback(fetch_result)
 
     with open(os.path.join(out_dir, "news_dedup.json"), "w", encoding="utf-8") as f:
