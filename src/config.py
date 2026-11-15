@@ -48,6 +48,10 @@ BOARDS_RECENT_DAYS = int(_env("BOARDS_RECENT_DAYS", "5"))
 # 去重阶段最多取多少条同花顺 7×24 快讯（越多单次模型调用越慢，超时风险越高）
 DEDUP_MAX_7X24 = int(_env("DEDUP_MAX_7X24", "400"))
 
+# 去重结果的事件数下限：低于该值视为模型降级/异常输出（如 8 万字符素材只回吐 1 条），
+# 直接用启发式降级保住素材，避免整篇纪要只建立在 1 条新闻上
+DEDUP_MIN_EVENTS = int(_env("DEDUP_MIN_EVENTS", "10"))
+
 # ---------- 邮件告警 ----------
 ALERT_SMTP_HOST = _env("ALERT_SMTP_HOST", "smtp.163.com")
 ALERT_SMTP_PORT = int(_env("ALERT_SMTP_PORT", "465"))

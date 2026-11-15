@@ -142,6 +142,32 @@ def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
     return pool
 
 
+def _build_peer_candidates(pool: list, relevant: list, sectors_max: int = 6, per_sector: int = 6) -> dict:
+    """按板块给出「同环节对手候选」：板块梯队中与新闻主体无强关联关系的个股。
+
+    负面事件（主体特有）需要推导受益方时，模型从同板块非供应链个股中挑选，
+    比让它凭空回忆竞争对手更可验证。返回 {板块: [个股名称...]}。
+    """
+    supply = {
+        p.get("stock_name") for p in (pool or [])
+        if p.get("pool_type") in ("strong-entity", "strong-loc") and p.get("stock_name")
+    }
+    groups = {}
+    for r in relevant or []:
+        sec, name = r.get("sector"), r.get("stock_name")
+        if not sec or not name:
+            continue
+        names = groups.setdefault(sec, [])
+        if name not in names:
+            names.append(name)
+    out = {}
+    for sec, names in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:sectors_max]:
+        peers = [n for n in names if n not in supply][:per_sector]
+        if peers:
+            out[sec] = peers
+    return out
+
+
 def _build_news_text(events: list) -> str:
     # Gemini 1M 上下文，放宽上限：最多取前 400 条，单条正文 3000 字
     events = events[:400]
@@ -243,6 +269,233 @@ def _ensure_asia_section(text: str, market_text: str) -> str:
     return "\n".join(block)
 
 
+# ---------- 方向一致性校验（负面事件的三方映射） ----------
+RISK_WORDS = (
+    "辞职", "辞去", "辞任", "免职", "被查", "留置", "立案", "调查", "处罚", "罚款",
+    "诉讼", "冻结", "减持", "质押", "爆仓", "下滑", "亏损", "预亏", "终止", "失败",
+    "事故", "召回", "停产", "退市", "造假", "违规", "警示", "下调",
+)
+NEG_LEVELS = ("利空", "偏空")
+# 强负面事由：标「中性」也与其性质不符，至少应为「中性偏空」
+PUNITIVE_WORDS = (
+    "立案", "被查", "留置", "处罚", "罚款", "造假", "退市", "停产", "召回",
+    "冻结", "爆仓", "警示",
+)
+RIVAL_BASIS = ("替代", "竞争", "同类", "国产", "可切换", "份额", "受益", "供货占比", "对标")
+
+# 行业共性负面：打击整个行业，对手同样承压，不得推导「对手受益」
+INDUSTRY_WORDS = (
+    "价格战", "产能过剩", "供过于求", "需求下滑", "需求疲软", "库存高企", "去库存",
+    "全行业", "行业性", "同业", "监管收紧", "关税", "加征", "降价", "景气下行",
+    "集体下调", "毛利率下滑",
+)
+# 行业共性场景下把「受益/关注」类措辞改成承压措辞，避免风险敞口表里出现正向词
+NEUTRAL_MAP = {
+    "份额提升": "份额流失", "受益": "承压", "利好": "利空", "关注逻辑": "敞口",
+    "关注": "敞口", "催化": "扰动", "低吸": "", "布局": "", "机会": "风险",
+    "替代": "替代风险",
+}
+
+
+def _neutralize(text: str) -> str:
+    """把个股依据里的正向措辞改成中性/承压措辞（单次替换，避免连锁重复）。"""
+    pat = re.compile("|".join(map(re.escape, NEUTRAL_MAP)))
+    return pat.sub(lambda m: NEUTRAL_MAP[m.group(0)], text)
+
+
+def _policy_item_spans(lines: list) -> list:
+    """返回「二、重大产业与政策」内各条目的 [start, end) 行号区间。"""
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("二、")), None)
+    if lo is None:
+        return []
+    hi = next(
+        (i for i, l in enumerate(lines) if i > lo and re.match(r"^[三四五六七]、", l.strip())),
+        len(lines),
+    )
+    starts = [i for i in range(lo + 1, hi) if re.match(r"^\d+\.", lines[i].strip())]
+    spans = []
+    for k, st in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else hi
+        spans.append((st, end))
+    return spans
+
+
+def _tables_in(lines: list, lo: int, hi: int) -> list:
+    """返回 [lo, hi) 内的表格区间列表（连续含制表符的行，首行为表头）。"""
+    out, i = [], lo
+    while i < hi:
+        if "\t" in lines[i] and i + 1 < hi and "\t" in lines[i + 1]:
+            st = i
+            while i < hi and "\t" in lines[i]:
+                i += 1
+            out.append((st, i))
+        else:
+            i += 1
+    return out
+
+
+def _check_direction_consistency(text: str, pool: list) -> str:
+    """强制「负面事件 ≠ 全链条利好」：纠正方向标注、切换表头、剔除跑题个股。
+
+    - 影响指数写「利好」但正文含辞职/立案/减持等风险词（或行业性负面词）→ 纠正方向；
+    - 主体特有负面：供应链股归「风险敞口」，对手/替代股归「替代逻辑」；
+    - 行业共性负面（价格战/产能过剩/需求下滑等）：同业一起承压，统一只出「风险敞口」；
+    - 与本条主题和替代依据都无关的个股行/风险提示行 → 删除。
+    """
+    lines = text.splitlines()
+    supply = {
+        p.get("stock_name") for p in (pool or [])
+        if p.get("pool_type") in ("strong-entity", "strong-loc") and p.get("stock_name")
+    }
+    fixed_level = table_fix = dropped = 0
+    missing_rival = 0
+    industry_cnt = 0
+
+    # 从后往前处理：条目内表格行数会变化，倒序可保证前面条目的行号不失效
+    for lo, hi in reversed(_policy_item_spans(lines)):
+        body = "\n".join(lines[lo:hi])
+        m = re.search(r"影响指数[：:]\s*\**\s*([^|*\n]+)", body)
+        level = m.group(1).strip() if m else ""
+        risk_hit = [w for w in RISK_WORDS if w in body]
+        industry_hit = [w for w in INDUSTRY_WORDS if w in body]
+        is_industry = bool(industry_hit)
+
+        # 1) 方向标注与事件性质冲突 → 纠正
+        new_level, why = "", ""
+        if level and "利好" in level and (risk_hit or industry_hit):
+            new_level = "一般利空" if is_industry else ("中性偏空" if "中性" in level else "一般利空")
+            why = "/".join((industry_hit or risk_hit)[:3])
+        elif level and "中性" in level and "偏空" not in level and (
+            industry_hit or (set(risk_hit) & set(PUNITIVE_WORDS))
+        ):
+            new_level = "中性偏空"
+            why = "/".join((industry_hit or sorted(set(risk_hit) & set(PUNITIVE_WORDS)))[:3])
+
+        if new_level:
+            for k in range(lo, hi):
+                if "影响指数" in lines[k]:
+                    lines[k] = re.sub(
+                        r"(影响指数[：:]\s*\**\s*)[^|*\n]+?(?=\s*[|*])",
+                        lambda mm: mm.group(1) + new_level,
+                        lines[k],
+                        count=1,
+                    )
+                    break
+            print(f"[GEN][WARN] 方向自相矛盾（出现「{why}」却标「{level}」），已纠正为「{new_level}」")
+            level, fixed_level = new_level, fixed_level + 1
+
+        if not any(k in level for k in NEG_LEVELS):
+            continue
+
+        if is_industry:
+            industry_cnt += 1
+            print(
+                f"[GEN][WARN] 判定为行业共性负面（{'/'.join(industry_hit[:3])}）："
+                f"同业一起承压，只保留「风险敞口」，不输出对手受益表"
+            )
+
+        # 2) 主题词：标题按「——」「/」拆分
+        title = re.sub(r"^\d+\.\s*", "", lines[lo].strip())
+        topics = {t for t in re.split(r"[——/、，,：:\s]+", title) if len(t) >= 2}
+
+        # 3) 承压方与受益方必须分表：供应链股/行业共性 → 风险敞口，其余 → 替代逻辑
+        tables = _tables_in(lines, lo, hi)
+        rebuild = {}
+        supply_names, rival_names = set(), set()
+        for ts, te in tables:
+            header = [c.strip() for c in lines[ts].split("\t")]
+            col2 = header[1] if len(header) > 1 else "近期表现"
+            risk_rows, rival_rows = [], []
+            for k in range(ts + 1, te):
+                cols = [c.strip() for c in lines[k].split("\t")]
+                if not cols or not cols[0]:
+                    continue
+                name = cols[0]
+                perf = cols[1] if len(cols) > 2 else ""
+                basis = cols[-1]
+                if is_industry:
+                    # 行业共性：同业无差别承压，全部归入风险敞口
+                    risk_rows.append((name, perf, _neutralize(basis)))
+                elif name in supply:
+                    risk_rows.append((name, perf, basis))
+                elif any(w in basis for w in RIVAL_BASIS):
+                    rival_rows.append((name, perf, basis))
+                else:
+                    dropped += 1
+                    print(f"[GEN][WARN] 个股既非承压方也无可验证替代依据，已删除: {name}（{basis}）")
+
+            block = []
+            if risk_rows:
+                block.append(f"股票名称\t{col2}\t风险敞口")
+                block += [f"{n}\t{p}\t{b}" for n, p, b in risk_rows]
+            if rival_rows:
+                if block:
+                    block.append("")
+                block.append(f"股票名称\t{col2}\t替代逻辑")
+                block += [f"{n}\t{p}\t{b}" for n, p, b in rival_rows]
+
+            if block != [l for l in lines[ts:te]]:
+                rebuild[ts] = (block, te)
+                table_fix += 1
+                if is_industry:
+                    print(f"[GEN][WARN] 行业共性个股表已统一为「风险敞口」：{len(risk_rows)} 只")
+                else:
+                    print(f"[GEN][WARN] 利空事件个股表已重构：承压 {len(risk_rows)} 只 / 受益 {len(rival_rows)} 只")
+            supply_names |= {n for n, _, _ in risk_rows}
+            rival_names |= {n for n, _, _ in rival_rows}
+
+        has_rival = bool(rival_names) and not is_industry
+
+        # 4) 应用表格重构（按条目内偏移安全替换）
+        if rebuild:
+            new_block, i = [], lo
+            while i < hi:
+                if i in rebuild:
+                    block, te = rebuild[i]
+                    new_block.extend(block)
+                    i = te
+                else:
+                    new_block.append(lines[i])
+                    i += 1
+            lines[lo:hi] = new_block
+            hi = lo + len(new_block)
+
+        # 5) 主体特有负面必须给出受益方向：模型没写就补一行方向说明（不点名个股）
+        if not has_rival and not is_industry:
+            primary = title.split("——")[0].split("/")[0].strip() or title
+            pos = lo
+            for k in range(lo, hi):
+                if lines[k] is not None and lines[k].strip():
+                    pos = k + 1
+            lines.insert(pos, f"替代方向：{primary}同环节的竞争/可替代厂商，本次未匹配到可验证标的。")
+            hi += 1
+
+        # 6) 风险提示必须与本条主题同源
+        for k in range(lo, hi):
+            if lines[k] is None:
+                continue
+            s = lines[k].strip()
+            if "风险提示" in s and topics and not any(t in s for t in topics):
+                lines[k] = None
+                dropped += 1
+                print(f"[GEN][WARN] 风险提示与本条主题无关，已删除: {s[:40]}")
+
+        if not has_rival and not is_industry:
+            missing_rival += 1
+            print(f"[GEN][WARN] 利空事件缺少「受益方（对手/替代）」表: {title[:40]}")
+
+    if fixed_level or table_fix or dropped:
+        print(
+            f"[GEN] 方向一致性校验：纠正方向 {fixed_level} 处，重构个股表 {table_fix} 处，"
+            f"删除跑题行 {dropped} 行，行业共性仅承压 {industry_cnt} 条"
+        )
+    if missing_rival:
+        print(f"[GEN][WARN] 共 {missing_rival} 条利空事件未给出对手受益方向（规则要求必须给出）")
+
+    out = "\n".join(l for l in lines if l is not None)
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
 def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
     """生成后事实自检：个股来源、跨主题重复、无依据的指数权重断言。仅告警。"""
     known = {r.get("stock_name") for r in board_records if r.get("stock_name")}
@@ -319,6 +572,10 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     pool = _build_relevance_pool(yd_rows or [], news_text, board_records)
     pool_json = json.dumps(pool, ensure_ascii=False, indent=2)
 
+    # 同板块对手候选（负面事件反向推导受益方时使用）
+    peers = _build_peer_candidates(pool, relevant)
+    peers_json = json.dumps(peers, ensure_ascii=False, indent=2) if peers else "（无候选）"
+
     # 公告数据格式化（供"正面信息"/"负面信息"使用）
     poster_lines = []
     for ann in (poster_data or []):
@@ -347,6 +604,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 上一交易日与亚太市场数据（真实行情）
 - 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
 - 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
+- 第四段严禁写「海外主要股指暂无显著异动」「相关品种价格保持平稳」这类无数据支撑的断言：没有对应品种数据就只写有数据的品种，全无数据则整段省略。
 
 # 用词与合规要求
 - 全文禁止出现「建议」「推荐」以及「建议投资者」「建议关注」等字样，不得向读者给出任何投资操作指令。
@@ -356,7 +614,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 分类与标注要求
 - 领域标签：宏观经济、行业政策、国际市场、公司个股、商品价格、国际股市等。
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
-- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」给出板块中容易大涨（尤其涨停）的个股；若梯队数据中无相关个股，则不列个股（严禁自行补充或联网检索）。
+- 事件性质决定方向（硬约束，不得用主观理由改判）：人事变动（辞职/辞任/免职/被查/失联）、立案调查、处罚、诉讼、账户冻结、减持、业绩下滑/亏损/终止、事故/召回、退市 → 影响指数只能取「一般利空」「重大利空」或「中性」；此类事件严禁标注「利好」，也不得用「属正常治理安排」「影响有限」「不改基本面」等理由改判。
+- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」给出板块中容易大涨（尤其涨停）的个股；若梯队数据中无相关个股，则不列个股（严禁自行补充或联网检索）。对特定板块利空时，按下方「负面事件的三方映射」处理。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
@@ -365,6 +624,19 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
 
+# 负面事件的三方映射（强制，优先级仅低于标题日期）
+- 只要新闻主体出现负面（利空/偏空），必须把结论拆成「受损主体 + 承压方 + 受益方」三方，不得只写一句"影响有限"了事。
+- 先判断负面是「主体特有」还是「行业共性」：
+  · 主体特有（只打击单个公司/单条供应链）：如某公司被查、停产、召回、退单、被制裁、CEO 辞职、财务造假 → 承压方与受益方都要写，对手是反向机会。
+  · 行业共性（打击整个行业）：如需求下滑、价格战、产能过剩、全行业库存高企、监管收紧、关税加征、全行业降价 → **只写承压，不写受益方**（对手同样承压），个股表统一用「风险敞口」，并在结论中说明"行业性压力，同业普跌"。
+- 承压方：与主体存在 供货/参股/代理/代工/中标/客户 关系的个股 → 表头必须是「股票名称	近期表现	风险敞口」，措辞只能用「订单占比」「客户集中度」「替代风险」「敞口」；该表严禁出现「关注」「受益」「催化」「低吸」「关注逻辑」等字样。
+- 受益方（仅主体特有负面）：主体的竞争对手或可替代供应商（同一环节、同类产品、国产替代、客户可切换、份额可转移）→ 表头必须是「股票名称	近期表现	替代逻辑」，可以正向表述为「受益」「替代」「份额提升」。
+- 主体特有负面必须给出受益方表（这是投资者的反向机会所在）；确实找不到可验证标的时，也必须写一行「替代方向：<环节描述>（暂无对应标的）」，不得整块省略。
+- 承压方与受益方必须分成两张表，中间空一行；同一只股票不得同时出现在两张表里。
+- 受益方必须写明替代依据，依据优先取自「个股关联池」reason 原文，其次取自「同板块对手候选」；严禁把与主体有供货/参股/代理/代工关系的个股放进受益方表。
+- 受益方个股必须是真实存在的 A 股上市公司，优先从「同板块对手候选」「板块梯队数据」「个股关联池」「公告数据」中选取，严禁编造代码或名称。
+- 第七段方向判断必须与上述结论一致：主体链条不得写「偏暖」，受益方向可单独列为「偏暖」或「关注」。
+
 # 强关联个股规则（置顶规则，优先级高于涨停梯队排序）
 - 「个股关联池」来自异动原因库，每条含 stock_name/reason/labels 及 pool_type（命中方式）与 match（命中片段）：
   · strong-entity：reason 中存在新闻主体直接关联（如「长江存储IPO」↔ reason「参股长江存储」「供货长江存储」），最强信号。
@@ -372,7 +644,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
   · weak-concept / weak-sector：仅概念/板块重合，供参考，不算强关联。
 - 新闻涉及特定主体（公司/项目/产品/指数）且池中个股与其有 参股/持股/供货/代理/中标/合作/收购 等直接关系 → 该股为该新闻「强关联股」。
 - 强关联股必须排在对应主题个股表的最前面（先于涨停梯队股）。
-- 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因中的「命中片段」为主。
+- 强关联股即使不在涨停梯队中，也必须纳入该主题的个股表：近期表现列填「强关联」，关注逻辑以其异动原因中的「命中片段」为主。**该项仅在主题方向为利好或中性时适用；方向为利空/偏空时，强关联股一律归入「风险敞口」表，不得使用「关注逻辑」列。**
 - 关注逻辑溯源：个股表「关注逻辑」列只能写本次新闻实际命中的概念（个股关联池的 match 命中片段 / reason 中与 match 相关的片段），严禁照抄完整异动原因。reason 已剔除与本次新闻无关的并存概念；若 reason 内仍含无关概念（如商业航天、固态电池等），也不得写入关注逻辑。
 - 表题一致：某主题个股表下的每只股，其「关注逻辑」必须与该主题直接相关；命中概念≠异动原因首词时，以命中概念为准；若个股命中的概念与当前主题表不符，则该股不应出现在此表（写入其命中概念对应的主题表）。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
@@ -392,6 +664,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
 # 个股关联池（异动原因库，命中当日新闻；reason 为其历史异动原因，labels 为概念标签）
 {pool_json}
+
+# 同板块对手候选（板块梯队中与新闻主体无强关联关系的同环节个股，供负面事件反向推导受益方）
+{peers_json}
 
 # 公告数据（东方财富公告 API，上个交易日15:00至当前的公司公告，含公告标题与类型）
 {poster_text}
@@ -430,6 +705,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
+
+    # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
+    text = _check_direction_consistency(text, pool)
 
     # 统一「策略见解」标题并清除投资建议类措辞
     text, _ = _sanitize_advice_words(text)

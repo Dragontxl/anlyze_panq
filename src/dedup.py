@@ -126,6 +126,14 @@ def run(fetch_result: dict, date8: str, out_dir: str, prev_trade_date: str = Non
                 "detail": e.get("detail", ""),
             })
         print(f"[DEDUP] 跨源去重完成，事件数: {len(norm)}", flush=True)
+        if len(norm) < config.DEDUP_MIN_EVENTS:
+            print(
+                f"[DEDUP][WARN] 事件数 {len(norm)} 低于下限 {config.DEDUP_MIN_EVENTS}，"
+                f"判定为模型降级输出，改用启发式降级保住素材",
+                flush=True,
+            )
+            norm = _fallback(fetch_result)
+            print(f"[DEDUP] 启发式降级后事件数: {len(norm)}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"[DEDUP][WARN] 跨源去重失败（{type(e).__name__}），启用启发式降级: {e}", flush=True)
         norm = _fallback(fetch_result)

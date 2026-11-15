@@ -80,25 +80,42 @@ def fetch_prev_indices(prev_day: str) -> list:
 
 
 def fetch_asia_open() -> list:
-    """获取亚太市场实时（开盘）行情。"""
-    url = "http://push2.eastmoney.com/api/qt/stock/get"
+    """获取亚太市场实时（开盘）行情。
+
+    东财接口偶发返回 HTML 拦截页（JSON 解析报 ValueError），此时换协议/域名重试，
+    否则第四段会因缺数据而写成"海外股指暂无显著异动"这种无依据断言。
+    """
+    urls = [
+        "http://push2.eastmoney.com/api/qt/stock/get",
+        "https://push2.eastmoney.com/api/qt/stock/get",
+        "http://push2his.eastmoney.com/api/qt/stock/get",
+    ]
     out = []
     for secid, name in ASIA_LIST:
-        try:
-            r = _get(url, params={"secid": secid, "fields": "f43,f46,f57,f58,f60,f169,f170"}, timeout=15)
-            d = r.json().get("data") or {}
-            if not d.get("f43"):
-                continue
-            out.append({
-                "name": d.get("f58") or name,
-                "price": d["f43"] / 100,
-                "open": (d.get("f46") or 0) / 100,
-                "prev_close": (d.get("f60") or 0) / 100,
-                "chg": (d.get("f169") or 0) / 100,
-                "pct": (d.get("f170") or 0) / 100,
-            })
-        except Exception as e:  # noqa: BLE001
-            print(f"[MARKET] {name} 实时行情获取失败: {e}")
+        d = None
+        for url in urls:
+            for attempt in range(2):
+                try:
+                    r = _get(url, params={"secid": secid, "fields": "f43,f46,f57,f58,f60,f169,f170"}, timeout=15)
+                    body = r.json()
+                    d = (body.get("data") if isinstance(body, dict) else None) or {}
+                    break
+                except Exception as e:  # noqa: BLE001
+                    print(f"[MARKET] {name} 实时行情失败({url} 第{attempt + 1}次): {e}", flush=True)
+                    time.sleep(1 + attempt)
+            if d and d.get("f43"):
+                break
+        if not (d and d.get("f43")):
+            print(f"[MARKET] {name} 实时行情最终获取失败", flush=True)
+            continue
+        out.append({
+            "name": d.get("f58") or name,
+            "price": d["f43"] / 100,
+            "open": (d.get("f46") or 0) / 100,
+            "prev_close": (d.get("f60") or 0) / 100,
+            "chg": (d.get("f169") or 0) / 100,
+            "pct": (d.get("f170") or 0) / 100,
+        })
     return out
 
 
