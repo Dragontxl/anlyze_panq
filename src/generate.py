@@ -4,8 +4,10 @@ import re
 
 import agnes
 import boards
+import chain
 import config
 import date_utils
+import importance
 import yd_reason
 
 
@@ -142,6 +144,83 @@ def _build_relevance_pool(yd_rows: list, news_text: str, records: list) -> list:
     return pool
 
 
+def _build_chain_candidates(yd_rows: list, board_records: list, news_text: str) -> dict:
+    """按产业链映射规则，从异动原因库挑出受益环节候选股（附板块梯队近期表现）。
+
+    返回 {"logic", "links", "core_links", "stocks": [...]}；无规则命中或无候选返回 {}。
+    候选只来自异动原因库，标注 stock_code/reason，模型不得再自行补充个股。
+    """
+    rules = chain.match(news_text)
+    if not rules:
+        return {}
+    links = chain.terms(rules)
+    if not links:
+        return {}
+
+    cutoff = boards.recent_cutoff(board_records)
+    recent = {}
+    for r in board_records or []:
+        name, d = r.get("stock_name"), r.get("trade_date") or ""
+        if not name or (cutoff and d < cutoff):
+            continue
+        if name not in recent or d > (recent[name].get("trade_date") or ""):
+            recent[name] = r
+
+    core, other, seen = [], [], set()
+    for row in (yd_rows or []):
+        name = row.get("stock_name")
+        reason = row.get("reason") or ""
+        if not name or name in seen:
+            continue
+        blob = reason + " " + " ".join(row.get("labels") or [])
+        rank = next((i for i, t in enumerate(links) if t in blob), None)
+        if rank is None:
+            continue
+        seen.add(name)
+        rec = recent.get(name)
+        perf = ""
+        if rec and rec.get("tier") and rec.get("trade_date"):
+            d = rec["trade_date"]
+            perf = f"{rec['tier']}（{int(d[4:6])}/{int(d[6:8])}）"
+        item = {
+            "stock_name": name,
+            "stock_code": row.get("stock_code") or "",
+            "link": links[rank],
+            "reason": reason[:120],
+            "recent": perf,
+            "high_end": any(k in blob for k in ("800G", "1.6T", "3.2T", "CPO", "硅光", "光芯片")),
+            "leader": chain.leader_rank(name),
+            "_rank": rank,
+        }
+        (core if (rank < 2 or item["leader"] < 99) else other).append(item)
+
+    def _key(e):
+        return (e["leader"] >= 99, e["leader"], e["_rank"], not e["high_end"],
+                not e["recent"], e["stock_name"])
+
+    core.sort(key=_key)
+    other.sort(key=_key)
+    max_core = max(r.get("max_core", 8) for r in rules)
+    max_other = max(r.get("max_other", 4) for r in rules)
+    stocks = core[:max_core] + other[:max_other]
+    if not stocks:
+        return {}
+    for s in stocks:
+        s.pop("_rank", None)
+        s.pop("leader", None)
+    print(
+        f"[GEN] 产业链映射: {'/'.join(r['name'] for r in rules)}，"
+        f"候选 {len(stocks)} 只（核心 {min(len(core), max_core)}）",
+        flush=True,
+    )
+    return {
+        "logic": chain.logic(rules),
+        "links": links,
+        "core_links": links[:2],
+        "stocks": stocks,
+    }
+
+
 def _build_peer_candidates(pool: list, relevant: list, sectors_max: int = 6, per_sector: int = 6) -> dict:
     """按板块给出「同环节对手候选」：板块梯队中与新闻主体无强关联关系的个股。
 
@@ -174,7 +253,16 @@ def _build_news_text(events: list) -> str:
     lines = []
     for i, e in enumerate(events, 1):
         detail = (e.get("detail") or e.get("summary") or "")[:3000]
-        lines.append(f"【事件{i}】信源:{e.get('source','')} | 标题:{e.get('title','')}\n{detail}")
+        meta = ""
+        score = e.get("importance")
+        if isinstance(score, (int, float)):
+            reasons = "、".join(e.get("importance_reasons") or [])
+            meta = f" | 重要性:{score}分/{e.get('importance_level', '一般')}"
+            if reasons:
+                meta += f"（{reasons}）"
+        lines.append(
+            f"【事件{i}】信源:{e.get('source', '')}{meta} | 标题:{e.get('title', '')}\n{detail}"
+        )
     return "\n\n".join(lines)
 
 
@@ -521,6 +609,328 @@ def _fact_check(text: str, board_records: list, yd_rows: list) -> None:
         print(f"[GEN][WARN] 指数/权重类断言需人工核对: {m.group(0)[:80]}")
 
 
+_TITLE_SPLIT = re.compile(
+    r"[，。、；：！？《》【】（）()\[\]\s|·—\-/]+|"
+    r"(?:恢复|宣布|表示|公告|称|拟|将|已|被|与|和|及|的|了|在|重新|担任|出任|复职|回归)"
+)
+
+
+def _title_chunks(title: str) -> list:
+    """把事件标题切成可用于正文比对的片段（去掉动作/连接词，长片段补 3-gram）。"""
+    chunks = []
+    for part in _TITLE_SPLIT.split(title or ""):
+        part = part.strip()
+        if len(part) >= 2:
+            chunks.append(part)
+        if len(part) >= 6:
+            chunks.extend(part[i:i + 3] for i in range(len(part) - 2))
+    return chunks
+
+
+def _section(text: str, start: str, end: str) -> str:
+    """截取 start 到 end 之间的正文（end 缺失时截到文末）。"""
+    i = text.find(start)
+    if i < 0:
+        return ""
+    j = text.find(end, i + len(start))
+    return text[i:j] if j > 0 else text[i:]
+
+
+def _importance_top_n(events: list, default: int = 5, cap: int = 8) -> int:
+    """覆盖校验的条目数：至少前 default 条，并覆盖所有「核心」事件（上限 cap）。"""
+    n = default
+    for i, e in enumerate(events[:cap]):
+        if e.get("importance_level") == "核心":
+            n = max(n, i + 1)
+    return min(n, cap)
+
+
+def _is_critical_gap(event: dict, idx: int, kind: str) -> bool:
+    """该缺口是否必须修复：由程序打分决定，而非写死某条新闻/某个名次。
+
+    - 「核心」事件（分数 ≥ CORE_SCORE）被并入/缺失/仅散见 → 必须修复；
+    - 「重要」事件缺失，或高居第 1 却未单独成条 → 必须修复；
+    - 事件未带分数（老数据/单测）时，退回「第 1 条被并入或前 3 条缺失」。
+    """
+    score = event.get("importance")
+    lvl = event.get("importance_level")
+    if isinstance(score, (int, float)):
+        if idx == 1 and kind in ("buried", "missing", "elsewhere"):
+            return True
+        if lvl == "核心" and kind in ("buried", "missing", "elsewhere"):
+            return True
+        if lvl == "重要" and kind in ("buried", "missing"):
+            return True
+        return False
+    return (idx == 1 and kind in ("buried", "missing")) or (
+        idx <= 3 and kind == "missing"
+    )
+
+
+def _top_event_gaps(text: str, events: list, top_n: int = None) -> list:
+    """返回重要性排序前 N 条事件的头条覆盖缺口（空列表=全部已单独成条）。
+
+    每项 {"idx", "title", "kind", "critical"}：
+      kind=buried     只出现在「二、」其它条目正文，未单独成条；
+      kind=elsewhere  只散见于其它段落；
+      kind=missing    全文未出现。
+    critical 由事件的重要性分数决定（见 _is_critical_gap）。
+    """
+    gaps = []
+    if not events:
+        return gaps
+    if top_n is None:
+        top_n = _importance_top_n(events)
+    sec = _section(text, "二、", "三、")
+    if not sec:
+        # 连第二段都没有时，前 3 条全部视为缺失
+        for idx, e in enumerate(events[:min(3, top_n)], 1):
+            title = (e.get("title") or "").strip()
+            if title:
+                gaps.append({"idx": idx, "title": title, "kind": "missing",
+                             "critical": True})
+        return gaps
+    heads = [
+        line.strip() for line in sec.splitlines()
+        if re.match(r"^\d+[.、]\s*", line.strip())
+    ]
+    head_text = "\n".join(heads)
+
+    for idx, e in enumerate(events[:top_n], 1):
+        title = (e.get("title") or "").strip()
+        chunks = _title_chunks(title)
+        if not chunks:
+            continue
+        if any(c in head_text for c in chunks):
+            continue
+        if any(c in sec for c in chunks):
+            kind = "buried"
+        elif any(c in text for c in chunks):
+            kind = "elsewhere"
+        else:
+            kind = "missing"
+        critical = _is_critical_gap(e, idx, kind)
+        gaps.append({"idx": idx, "title": title, "kind": kind,
+                     "critical": critical,
+                     "importance": e.get("importance"),
+                     "level": e.get("importance_level")})
+    return gaps
+
+
+def _check_top_events(text: str, events: list, top_n: int = None) -> None:
+    """校验重要性排序前 N 条事件是否在「二、」中单独成条。仅告警。"""
+    gaps = _top_event_gaps(text, events, top_n)
+    if not gaps:
+        return
+    counts = {"buried": 0, "elsewhere": 0, "missing": 0}
+    for g in gaps:
+        counts[g["kind"]] += 1
+        label = {
+            "buried": "仅出现在条目正文、未单独成条",
+            "elsewhere": "未列入第二段（仅散见于其它段落）",
+            "missing": "未写入纪要",
+        }[g["kind"]]
+        tag = "【需修复】" if g["critical"] else ""
+        print(f"[GEN][WARN] {tag}重要性第{g['idx']}条（{g.get('importance')}分）{label}: {g['title']}")
+    print(
+        f"[GEN][WARN] 头条覆盖校验（重要性前 {min(top_n or _importance_top_n(events), len(events))} 条）："
+        f"被并入条目 {counts['buried']} 条、仅散见其它段落 {counts['elsewhere']} 条、"
+        f"缺失 {counts['missing']} 条",
+        flush=True,
+    )
+
+
+_US_MARKET_KEYS = ("纳指", "纳斯达克", "标普", "道指", "道琼斯", "费城半导体", "费半")
+
+
+def _raw_market_hint(fetch_result: dict) -> str:
+    """把原始信源拼成一段文本，仅用于判断「当天新闻里是否含美股数据」。"""
+    if not fetch_result:
+        return ""
+    parts = [
+        fetch_result.get("eastmoney") or "",
+        fetch_result.get("cls") or "",
+        fetch_result.get("yicai") or "",
+        fetch_result.get("ths_zaopan") or "",
+    ]
+    for it in (fetch_result.get("ths_7x24") or []):
+        parts.append(f"{it.get('title', '')} {it.get('digest', '')}")
+    return "\n".join(parts)
+
+
+def _check_us_market(text: str, news_text: str, raw_text: str = "") -> None:
+    """原始/去重新闻含美股数据、但第四段无美股条目时告警。仅告警。"""
+    src = (news_text or "") + "\n" + (raw_text or "")
+    hits = [k for k in _US_MARKET_KEYS if k in src]
+    if len(hits) < 2:
+        return
+    sec = _section(text, "四、", "五、")
+    if not sec:
+        print("[GEN][WARN] 未找到「四、国际市场与商品」段落，美股表现无处写入")
+        return
+    if not any(k in sec for k in _US_MARKET_KEYS):
+        print(
+            f"[GEN][WARN] 新闻含美股数据（{'/'.join(hits)}），"
+            f"但「四、国际市场与商品」未写美股",
+            flush=True,
+        )
+
+
+def _check_chain_coverage(text: str, chain_data: dict) -> None:
+    """产业链映射候选存在、但正文未落地核心环节/候选个股时告警。仅告警。"""
+    if not chain_data or not chain_data.get("stocks"):
+        return
+    links = chain_data.get("links") or []
+    core = chain_data.get("core_links") or links[:2]
+    if core and not any(t in text for t in core):
+        names = "/".join(s.get("stock_name", "") for s in chain_data["stocks"][:5])
+        print(
+            f"[GEN][WARN] 产业链映射未落地：正文未提核心环节 {'/'.join(core)}"
+            f"（候选 {names} 等 {len(chain_data['stocks'])} 只）",
+            flush=True,
+        )
+        return
+    names = [s.get("stock_name") for s in chain_data["stocks"] if s.get("stock_name")]
+    if names and not any(n in text for n in names):
+        print(
+            f"[GEN][WARN] 产业链映射：已提环节但未使用任何候选个股（{'/'.join(names[:5])} 等）",
+            flush=True,
+        )
+
+
+_NEGATIVE_HINTS = (
+    "减持", "处罚", "立案", "下修", "召回", "下滑", "亏损", "制裁", "退市",
+    "停产", "造假", "暴跌", "辞职", "被查", "退单",
+)
+
+
+def _first_sentence(detail: str, limit: int = 200) -> str:
+    """取事件详情的第一句，供程序化补录时作为条目正文。"""
+    t = (detail or "").strip().replace("\n", " ")
+    if not t:
+        return ""
+    m = re.search(r"[。！？]", t)
+    s = t[:m.end()] if m else t
+    return s[:limit]
+
+
+def _event_impact(event: dict) -> str:
+    """程序化补录时的影响指数：方向看事件文本，量级看重要性分数（不臆测）。"""
+    blob = f"{event.get('title', '')} {event.get('detail', '')}"
+    if any(k in blob for k in _NEGATIVE_HINTS):
+        return "偏空"
+    score = event.get("importance")
+    if isinstance(score, (int, float)) and score >= importance.CORE_SCORE:
+        return "重大利好"
+    if isinstance(score, (int, float)) and score >= importance.IMPORTANT_SCORE:
+        return "一般利好"
+    return "中性"
+
+
+def _repair_note(gaps: list, chain_data: dict) -> str:
+    """生成「整篇重写」的修复要求，附在首次提示词与首版成稿之后。"""
+    lines = [
+        "",
+        "# 成稿修复要求（上一版遗漏头条，必须整篇重写，不能只补一句）",
+        "上一版《A股盘前纪要》存在下列头条覆盖问题。请依据「去重新闻」重写完整纪要，",
+        "七段版式与已有真实数据保持不变，只确保下列事件成为独立条目：",
+    ]
+    for g in gaps:
+        score = g.get("importance")
+        tag = f"（程序打分 {score} 分/{g.get('level', '')}）" if score is not None else ""
+        lines.append(
+            f"- 重要性第{g['idx']}条「{g['title']}」{tag}：必须作为「二、重大产业与政策」的独立条目，"
+            "首行格式为「N. 主题——标题」，条目正文和个股表必须与标题同一主题；"
+            "不得并入其它条目，也不得只出现在其它段落。"
+        )
+    if chain_data and chain_data.get("stocks"):
+        core = "/".join(chain_data.get("core_links") or [])
+        names = "、".join(s.get("stock_name", "") for s in chain_data["stocks"][:8])
+        lines.append(
+            f"- 命中产业链映射的全球/产业级事件，必须写明受益环节 {core} 及传导逻辑，"
+            f"个股表优先使用「产业链映射候选」中的标的（如 {names}）；"
+            "近期表现列照抄候选的 recent，为空写「产业链关联」。"
+        )
+    lines.append(
+        "- 修复后二段条目从 1 起连续编号；大势、公司公告、国际市场、策略见解等段落"
+        "保持上一版的真实数据，不得删减。"
+    )
+    return "\n".join(lines)
+
+
+def _inject_missing_events(text: str, events: list, gaps: list,
+                           chain_data: dict = None) -> tuple:
+    """确定性补录：把仍未成条的头条插到「二、」顶部并重新编号。
+
+    模型两版都漏写时的最后兜底。正文只取事件 detail 首句，不新增未经提供的事实；
+    命中产业链规则时附候选个股表（标的来自异动原因库）。返回 (文本, 补录条数)。
+    """
+    if not gaps or not events:
+        return text, 0
+    m = re.search(r"(?m)^[ \t]*二、", text)
+    if not m:
+        return text, 0
+    nl = text.find("\n", m.start())
+    if nl < 0:
+        return text, 0
+    head, rest = text[:nl + 1], text[nl + 1:]
+    j = rest.find("\n三、")
+    if j < 0:
+        j = rest.find("三、")
+    sec, tail = (rest[:j], rest[j:]) if j >= 0 else (rest, "")
+
+    blocks = []
+    for g in gaps:
+        idx = g["idx"] - 1
+        if idx < 0 or idx >= len(events):
+            continue
+        e = events[idx]
+        title = (e.get("title") or "").strip()
+        if not title:
+            continue
+        body = _first_sentence(e.get("detail") or "")
+        blob = f"{title} {body}"
+        use_chain = bool(chain_data and chain_data.get("stocks") and chain.match(blob))
+        if use_chain:
+            links = chain_data.get("links") or []
+            core = chain_data.get("core_links") or links[:2]
+            body = (body + " " if body else "") + (
+                f"该事件指向 {'/'.join(links[:4])} 等 A 股产业链环节，"
+                f"核心受益方向为 {'/'.join(core)}。"
+            )
+        block = [
+            f"1. {title}",
+            body,
+            f"**影响指数：** {_event_impact(e)} | 影响范围：特定板块",
+        ]
+        if use_chain:
+            rows = ["股票名称\t近期表现\t关注逻辑"]
+            for s in chain_data["stocks"][:6]:
+                rows.append(
+                    f"{s.get('stock_name', '')}\t{s.get('recent') or '产业链关联'}"
+                    f"\t{s.get('link', '')}（AI算力互联）"
+                )
+            block.append("\n".join(rows))
+        blocks.append("\n".join(x for x in block if x))
+
+    if not blocks:
+        return text, 0
+
+    sec = "\n\n".join(blocks) + "\n\n" + sec.lstrip("\n")
+    counter = [0]
+
+    def _renum(_m):
+        counter[0] += 1
+        return f"{counter[0]}. "
+
+    sec = re.sub(r"(?m)^[ \t]*\d+[.、][ \t]*", _renum, sec)
+    print(
+        f"[GEN][WARN] 模型两版均遗漏头条，已程序化补录 {len(blocks)} 条并重编号",
+        flush=True,
+    )
+    return head + sec + tail, len(blocks)
+
+
 def _sanitize_advice_words(text: str) -> tuple:
     """统一「策略见解」标题并清除「建议/推荐」等投资建议字样，返回 (文本, 替换次数)。"""
     origin = text
@@ -545,7 +955,7 @@ def _sanitize_advice_words(text: str) -> tuple:
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
         events_limit_down: list = None, prev_trade_date: str = None,
-        market_text: str = "") -> str:
+        market_text: str = "", fetch_result: dict = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
@@ -575,6 +985,25 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     # 同板块对手候选（负面事件反向推导受益方时使用）
     peers = _build_peer_candidates(pool, relevant)
     peers_json = json.dumps(peers, ensure_ascii=False, indent=2) if peers else "（无候选）"
+
+    # 产业链映射候选（全球级事件 → 光模块/CPO/光通信等受益环节）
+    chain_data = _build_chain_candidates(yd_rows or [], board_records, news_text)
+    chain_json = json.dumps(chain_data, ensure_ascii=False, indent=2) if chain_data else "（无）"
+    chain_rule = ""
+    if chain_data:
+        core_links = "/".join(chain_data.get("core_links") or [])
+        other_links = "/".join((chain_data.get("links") or [])[2:]) or "同产业链其它环节"
+        chain_rule = (
+            "# 产业链映射规则（全球/产业级事件必查，优先级高于泛概念排序）\n"
+            f"- 新闻主体命中「产业链映射候选」（如英伟达），除直接关联标的外，必须检查映射表："
+            f"核心环节（{core_links}）优先，其次 {other_links} 等跟随环节。\n"
+            "- 该主题个股表至少要列出核心环节的 2-3 只候选，即使它们当日没有涨停、不在板块梯队里；"
+            "候选已给出可验证名称与代码，属于允许的数据源，不算「自行补充个股」。\n"
+            "- 「近期表现」列：候选的 recent 非空则照抄；为空写「产业链关联」。\n"
+            "- 「关注逻辑」列写「<link>（AI算力互联）」，可用「产业链映射候选.logic」解释传导关系；"
+            "严禁写入候选之外的个股，严禁编造代码。\n"
+            "- 本规则仅在全球级利好事件下启用；事件为利空时不适用。\n\n"
+        )
 
     # 公告数据格式化（供"正面信息"/"负面信息"使用）
     poster_lines = []
@@ -611,12 +1040,26 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 第七段结尾统一使用「策略见解：」作为标题（不得写「核心策略」），只陈述市场逻辑、观察思路与仓位节奏，语气为客观陈述。
 - 需要表达方向偏好时，用「关注」「观察」「留意」等中性表述，替代「建议买入/建议配置」这类措辞。
 
+# 新闻重要性排序（程序打分，排序与成条依据）
+- 「去重新闻」已按程序打分降序排列，每条标注 `重要性:X分/核心|重要|一般` 及命中信号。信号包括：跨源印证（多家信源独立报道）、信源层级、版面位置、主体层级（宏观/监管 > 全球龙头 > 产业政策 > 行业级 > 单一个股）、市场反应（指数/商品涨跌）、产业链宽度；传闻/旧闻/ST 扣分。
+- 重要性前 3 条必须各自单独成条，并按分数从高到低排列，分数最高者为【事件1】；所有「核心」级别事件一条都不能漏。
+- 不得因「A 股没有直接标的」而把全球级/宏观级事件降为中性或并入其它条目；也不得把低分的单一个股公告排在高分事件之前。
+- 打分只决定排序与是否必须成条，不决定利好/利空方向；方向仍按事件原文判断。
+
+# 事件拆分与排序（强制，优先级仅次于标题日期）
+- 一条主题只讲一个事件：严禁把两个及以上互不相关的独立事件合并到同一条目里凑板块，也不得为凑「板块」把主事件写成同条正文里的一个分句。
+- 【事件1】= 程序打分最高的「核心」事件，本时间窗内最重要，必须单独成条（独立编号），标题直接取自该事件本身，不得与其它事件合并、不得降级为补充说明。
+- 事件标题必须体现该条的核心事实；不得用同主题里另一件更小的事（如回购、并购、人事）做标题而把真正的头条写成一句插入语。
+- 全球性重大事件（美股科技龙头、主要央行、大宗商品、地缘冲突）必须同时覆盖「事实」与「市场反应」两部分；市场反应（指数、期货、龙头个股涨跌幅）必须写入「四、国际市场与商品」，不得因为第二段已提及而省略。
+
 # 分类与标注要求
 - 领域标签：宏观经济、行业政策、国际市场、公司个股、商品价格、国际股市等。
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
+- 影响指数校准：涉及全球 AI/半导体龙头、主要指数级别波动的重大变化，不得因 A 股无直接标的而降级为「中性」；若板块梯队/个股关联池中存在算力、PCB、液冷、光模块、服务器等产业链映射，按「重大利好/重大利空」评估。
 - 事件性质决定方向（硬约束，不得用主观理由改判）：人事变动（辞职/辞任/免职/被查/失联）、立案调查、处罚、诉讼、账户冻结、减持、业绩下滑/亏损/终止、事故/召回、退市 → 影响指数只能取「一般利空」「重大利空」或「中性」；此类事件严禁标注「利好」，也不得用「属正常治理安排」「影响有限」「不改基本面」等理由改判。
-- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」给出板块中容易大涨（尤其涨停）的个股；若梯队数据中无相关个股，则不列个股（严禁自行补充或联网检索）。对特定板块利空时，按下方「负面事件的三方映射」处理。
+- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」与「产业链映射候选」给出板块中容易大涨（尤其涨停）的个股；若两者都无相关个股，则不列个股（严禁自行补充或联网检索）。对特定板块利空时，按下方「负面事件的三方映射」处理。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
+- 美股强制写入：若当日新闻出现美股三大指数、费城半导体指数或龙头科技股的涨跌幅，必须写入「国际市场与商品」的美股条目；该类数据与该事件在「重大产业与政策」中是否已提及无关。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
 - 模板骨架约束：模板示例中的 `<......>` 均为待填占位符，必须替换为当日真实内容；严禁把尖括号占位符本身、或占位符内的说明文字（如「取自当日新闻」）输出到纪要中。模板中的段落顺序与表格列名可以沿用，其余文字一律全新撰写。
@@ -649,7 +1092,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 表题一致：某主题个股表下的每只股，其「关注逻辑」必须与该主题直接相关；命中概念≠异动原因首词时，以命中概念为准；若个股命中的概念与当前主题表不符，则该股不应出现在此表（写入其命中概念对应的主题表）。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
 
-# 正面/负面信息规则（第三段「公司与个股」）
+{chain_rule}# 正面/负面信息规则（第三段「公司与个股」）
 - 「正面信息」和「负面/需关注信息」必须且只能使用「公告数据」中的真实公司公告，严禁使用「个股关联池」（异动原因库）中的内容。
 - 表格第一列的公司名必须出现在「公告数据」中；不在其中的公司（包括关联池里带「公告Q1增长」等历史异动原因的个股）一律不得写入本段。
 - 「公告数据」的公告标题已包含季度口径（如「前三季度」「第三季度」），照标题表述，不得改写为「一季度」等过期口径。
@@ -667,6 +1110,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
 # 同板块对手候选（板块梯队中与新闻主体无强关联关系的同环节个股，供负面事件反向推导受益方）
 {peers_json}
+
+# 产业链映射候选（新闻主体 → A股受益环节；候选来自异动原因库，含 stock_code/reason/recent/high_end）
+{chain_json}
 
 # 公告数据（东方财富公告 API，上个交易日15:00至当前的公司公告，含公告标题与类型）
 {poster_text}
@@ -693,6 +1139,52 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text = agnes.agnes_chat(messages, temperature=0.3, max_tokens=65500, retries=3)
     print(f"[GEN] 模型返回 {len(text or '')} 字符", flush=True)
 
+    # 头条兜底第一层：首版漏掉当日最重要新闻时，带缺口说明让模型整篇重写一次
+    gaps = [g for g in _top_event_gaps(text, events) if g["critical"]]
+    if gaps:
+        print(
+            f"[GEN][WARN] 首版成稿遗漏高重要性事件 {len(gaps)} 条，触发修复重写："
+            + "；".join(
+                f"{g['idx']}.{g['title']}({g.get('importance')}分)" for g in gaps[:3]
+            ),
+            flush=True,
+        )
+        repair_user = (
+            user
+            + "\n\n"
+            + _repair_note(gaps, chain_data)
+            + "\n\n# 上一版成稿（请按上述要求整篇重写，保留其中真实的行情与公告数据）\n"
+            + text
+        )
+        repaired = ""
+        try:
+            repaired = agnes.agnes_chat(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": repair_user},
+                ],
+                temperature=0.1,
+                max_tokens=65500,
+                retries=2,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[GEN][WARN] 修复重写调用失败: {e}", flush=True)
+        if repaired and len(repaired) >= len(text or "") * 0.5:
+            left = [g for g in _top_event_gaps(repaired, events) if g["critical"]]
+            if len(left) < len(gaps):
+                print(
+                    f"[GEN] 采用修复重写版本：头条缺口 {len(gaps)} → {len(left)} 条",
+                    flush=True,
+                )
+                text = repaired
+            else:
+                print(
+                    f"[GEN][WARN] 修复重写未改善（仍缺 {len(left)} 条），保留首版",
+                    flush=True,
+                )
+        elif repaired:
+            print("[GEN][WARN] 修复重写篇幅不足首版一半，已弃用", flush=True)
+
     # 占位符泄漏清理：删除含 <......> 占位符的行（模板占位未被替换时）
     text, dropped = _drop_placeholder_lines(text)
     if dropped:
@@ -705,6 +1197,14 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
+
+    # 头条兜底第二层：模型两版都漏写时，程序化补录并重编号（头条永不缺席）
+    gaps = [g for g in _top_event_gaps(text, events) if g["critical"]]
+    if gaps:
+        text, injected = _inject_missing_events(text, events, gaps, chain_data)
+        if injected:
+            # 补录可能在二段末尾留下多余空行，统一收敛
+            text = re.sub(r"\n{3,}", "\n\n", text)
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)
@@ -721,6 +1221,13 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 事实自检（个股来源 / 跨主题重复 / 指数权重断言）
     _fact_check(text, board_records, yd_rows or [])
+
+    # 头条覆盖自检：去重前 N 条是否单独成条、美股数据是否写入第四段（仅告警）
+    _check_top_events(text, events)
+    _check_us_market(text, news_text, _raw_market_hint(fetch_result))
+
+    # 产业链映射自检：英伟达等全球龙头事件是否落到光模块/光通信等环节（仅告警）
+    _check_chain_coverage(text, chain_data)
 
     # 强制规范化标题日期：无论模型输出何种日期，统一为运行日
     text = re.sub(

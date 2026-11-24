@@ -12,9 +12,10 @@
    - 同花顺早盘正文
    - 同花顺 7×24 快讯（当日 00:00 ~ now）
 3. Agnes AI 跨源去重（事件级，仅保留首个信源）→ `pqian/dedup/<YYYYMMDD>/news_dedup.json`
-4. 从 R2 `boardstidui/` 列举近 20 个交易日 `{YYYYMMDD}_boards_tidui.xlsx` 合并 → `boardstidui/boards_tidui_20.xlsx` + `boards_tidui_20.json`
-5. Agnes AI 依据 `templates/example_panq.txt` 模板生成 `pqian/<YYYYMMDD>_analyz_panq.txt`
-6. 全部产物上传 R2（`ashare` 桶）
+4. **新闻重要性打分**（`src/importance.py`）：按跨源印证、信源层级、版面位置、主体层级、影响范围、市场反应、产业链宽度给每条事件打分并降序排列，分数与命中信号写回 `news_dedup.json`
+5. 从 R2 `boardstidui/` 列举近 20 个交易日 `{YYYYMMDD}_boards_tidui.xlsx` 合并 → `boardstidui/boards_tidui_20.xlsx` + `boards_tidui_20.json`
+6. Agnes AI 依据 `templates/example_panq.txt` 模板生成 `pqian/<YYYYMMDD>_analyz_panq.txt`
+7. 全部产物上传 R2（`ashare` 桶）
 
 ## 预警机制
 
@@ -52,6 +53,50 @@
 - 与本条主题无关的个股行、风险提示行会被删除（例如英伟达段混入「AI医疗」「机器狗」）。
 - 提示词同时提供「同板块对手候选」数据块，避免模型凭空回忆竞争对手。
 
+## 新闻重要性判别（`src/importance.py`）
+
+去重只负责合并同一事件，**模型输出顺序不能当作重要性**。`importance.rank()` 对每条去重事件独立打分并降序排列，生成提示词、头条覆盖校验、补录兜底都以该排序为准：
+
+| 信号 | 说明 | 分值 |
+|---|---|---|
+| 跨源印证 | 多家信源独立报道同一事件（标题实体片段匹配） | 每多 1 家 +8，上限 +24 |
+| 信源层级 | 首个信源在早报体系中的位置（东财早餐 > 财联社 > 一财 > 同花顺早盘 > 7×24） | +1 ~ +6 |
+| 版面位置 | 在权威早报中越靠前越重要 | 0 ~ +4 |
+| 主体层级 | 宏观/监管 +10、全球龙头 +8、产业政策 +4、行业级 +3 | 见左 |
+| 市场反应 | 含指数/商品涨跌 +6、具体涨跌幅 +2、金额 +2 | 0 ~ +10 |
+| 产业链宽度 | 命中 A 股受益环节数量（`chain.py`） | 每环节 +2，上限 +8 |
+| 负向信号 | 网传/传闻 -4、旧闻 -4、ST -6、单一个股 -3 | 见左 |
+
+- `>=40` 为「核心」、`>=30` 为「重要」，其余「一般」；同时叠加相对排序：当日第 1 名至少「重要」，前 3 名至少「重要」。这样在信源缺失或标题被改写的交易日，仍能识别出当天最重要的几条。分数、排名与命中信号写入事件字段 `importance` / `importance_rank` / `importance_level` / `importance_reasons` / `sources_seen`。
+- 打分只判断重要性，不判断利好/利空；方向仍由生成阶段按事件原文判定。
+- 阈值集中在 `importance.CORE_SCORE` / `IMPORTANT_SCORE`，调参无需改 `generate.py`。
+
+## 头条覆盖校验与兜底
+
+去重只做事件级合并，不再丢弃事实：同一事件的后续硬数据（指数/期货/个股涨跌幅、金额、时间）会并入该事件的 `detail`，因此「公告 + 市场反应」会一起进入成稿素材。
+
+生成阶段按**程序打分排序**做三层保障：
+
+1. 提示词硬规则：重要性前 3 条必须各自单独成条，分数最高者为【事件1】；「核心」事件一条都不能漏；不得因 A 股无直接标的而降级。
+2. 首版成稿若遗漏「核心」/「重要」事件（`_top_event_gaps` 返回 critical），带缺口清单让模型整篇重写一次（`temperature=0.1`），仅在缺口减少时采用。
+3. 两版仍遗漏时，`_inject_missing_events` 按分数顺序把缺失事件补到「二、」顶部，正文只取该事件 `detail` 首句和程序判定的影响指数，并重新连续编号；命中产业链映射时附候选个股表。
+
+生成后另有两道**只告警、不阻断**的自检（日志前缀 `[GEN][WARN]`）：
+
+| 检查 | 触发条件 |
+|---|---|
+| 头条独立成条 | 重要性排序前 N 条（至少 5 条，并覆盖所有「核心」事件）未出现在「二、重大产业与政策」的条目标题里 |
+| 美股写入 | 原始信源含 ≥2 个美股关键词（纳指/标普/道指/费半等），但「四、国际市场与商品」没有美股条目 |
+
+## 产业链映射（全球龙头事件）
+
+`src/chain.py` 维护「新闻主体 → A 股受益环节」规则。当前内置：英伟达 / NVIDIA / 黄仁勋 / GB300 / B100 / B200 / Blackwell → 光模块、CPO、光通信、光芯片、光器件、铜缆、PCB、液冷（前两项为核心环节）。
+
+- 候选股只从「异动原因库」里筛（必须命中环节关键词），带 `stock_code` / `reason` / `recent` / `high_end`，模型不得自行补充个股。
+- 同一环节内按「代表股 → 环节优先级 → 高端产品（800G/1.6T/3.2T/CPO）→ 近期涨停」排序，最多 14 只核心 + 8 只跟随环节候选。
+- 生成后 `_check_chain_coverage` 校验：正文完全没提核心环节，或提了环节却没用任何候选股 → `[GEN][WARN]`。
+- 新增主题只需在 `CHAIN_RULES` 追加一条（`triggers` 用具体主体，避免「算力」这类泛词天天触发）。
+
 ## 部署
 
 1. 将本仓库推送到 GitHub。
@@ -87,7 +132,7 @@ python src/main.py
 
 ```
 .github/workflows/daily_panq.yml
-src/{config,date_utils,r2_client,alert,agnes,fetch,dedup,boards,generate,main}.py
+src/{config,date_utils,r2_client,alert,agnes,fetch,dedup,importance,boards,chain,generate,main}.py
 templates/example_panq.txt
 requirements.txt
 ```

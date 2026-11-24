@@ -1,4 +1,5 @@
-"""主流程编排：日期校验 → 多源抓取 → 去重 → 板块合并 → 公告爬取 → 生成纪要 → 上传 R2。"""
+"""主流程编排：日期校验 → 多源抓取 → 去重 → 重要性打分 → 板块合并 → 公告爬取 → 生成纪要 → 上传 R2。"""
+import json
 import os
 import sys
 import time
@@ -8,6 +9,7 @@ import config
 import date_utils
 import fetch
 import dedup
+import importance
 import boards
 import market
 import poster
@@ -109,11 +111,19 @@ def main():
     # ② 跨源去重
     t0 = _stage("跨源去重")
     events = dedup.run(fetch_result, date8_val, dedup_dir, prev_trade_date=prev_day)
+    _stage("跨源去重", t0)
+
+    # ②.5 新闻重要性打分：按跨源印证/主体层级/影响范围等信号排序，
+    # 生成阶段与头条校验均以此顺序为准（去重模型输出顺序不作为重要性依据）
+    t0 = _stage("新闻重要性打分")
+    events = importance.rank(events, fetch_result)
+    with open(os.path.join(dedup_dir, "news_dedup.json"), "w", encoding="utf-8") as f:
+        json.dump(events, f, ensure_ascii=False, indent=2)
     r2_client.upload_file(
         os.path.join(dedup_dir, "news_dedup.json"),
         f"{config.PQIAN_PREFIX}dedup/{date8_val}/news_dedup.json",
     )
-    _stage("跨源去重", t0)
+    _stage("新闻重要性打分", t0)
 
     # ③ 板块梯队合并（R2 列举 + 合并 + 上传）
     t0 = _stage("板块梯队")
@@ -138,6 +148,7 @@ def main():
         events, records, date8_val, out_dir,
         yd_rows=yd_rows, poster_data=poster_data, events_limit_down=events_ld,
         prev_trade_date=prev_day, market_text=market_data["text"],
+        fetch_result=fetch_result,
     )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
     _stage("生成纪要", t0)

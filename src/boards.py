@@ -209,6 +209,11 @@ def _rank_active_stocks(records: list, top_n: int = None) -> list:
     return out
 
 
+def recent_cutoff(records: list, days: int = None) -> str:
+    """最近 days 个交易日中最早一天的日期（供生成阶段裁剪过期记录）。"""
+    return _recent_cutoff(records, days if days is not None else config.BOARDS_RECENT_DAYS)
+
+
 def filter_by_news(records: list, news_text: str) -> list:
     """按新闻内容筛选相关板块个股；无匹配则返回最近一个交易日的全部。
     「近期表现」仅保留最近 BOARDS_RECENT_DAYS 个交易日，再按板块做「跨日去重 + 强度 Top-N」。"""
