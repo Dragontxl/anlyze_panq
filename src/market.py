@@ -13,6 +13,13 @@ INDEX_LIST = [
     ("0.399006", "创业板指"),
 ]
 
+# 隔夜美股三大指数（东财 secid：100.DJIA=道指、100.NDX=纳指、100.SPX=标普500）
+US_INDEX_LIST = [
+    ("100.DJIA", "道指"),
+    ("100.NDX", "纳指"),
+    ("100.SPX", "标普500"),
+]
+
 ASIA_LIST = [
     ("100.N225", "日经225"),
     ("100.KS11", "韩国KOSPI"),
@@ -79,6 +86,43 @@ def fetch_prev_indices(prev_day: str) -> list:
     return out
 
 
+def fetch_prev_us_indices(prev_day: str) -> list:
+    """获取隔夜美股三大指数在 prev_day 的收盘数据（东财日K，失败返回空列表）。
+
+    美股夜盘在北京时间次日凌晨收盘，其交易日历与 A 股基本对齐（prev_day 即隔夜交易日）；
+    遇美股休市则当日无 K 线，自动跳过，不阻塞其它数据。
+    """
+    url = "http://push2his.eastmoney.com/api/qt/stock/kline/get"
+    out = []
+    want = f"{prev_day[:4]}-{prev_day[4:6]}-{prev_day[6:]}"
+    for secid, name in US_INDEX_LIST:
+        try:
+            r = _get(url, params={
+                "secid": secid,
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "klt": 101, "fqt": 0, "end": "20500101", "lmt": 10,
+            }, timeout=15)
+            klines = (r.json().get("data") or {}).get("klines") or []
+            row = next((k for k in klines if k.startswith(want)), None)
+            if not row:
+                continue
+            p = row.split(",")
+            out.append({
+                "name": name,
+                "date": p[0],
+                "open": float(p[1]),
+                "close": float(p[2]),
+                "high": float(p[3]),
+                "low": float(p[4]),
+                "amount": float(p[6]),
+                "pct": float(p[8]),
+            })
+        except Exception as e:  # noqa: BLE001
+            print(f"[MARKET] 美股{name}日K获取失败: {e}")
+    return out
+
+
 def fetch_asia_open() -> list:
     """获取亚太市场实时（开盘）行情。
 
@@ -119,7 +163,7 @@ def fetch_asia_open() -> list:
     return out
 
 
-def _format(indices: list, asia: list, shpan: str) -> str:
+def _format(indices: list, asia: list, shpan: str, us: list = None) -> str:
     lines = []
     if indices:
         d = indices[0]["date"]
@@ -129,6 +173,12 @@ def _format(indices: list, asia: list, shpan: str) -> str:
                 f"- {it['name']}：收{it['close']:.2f}，涨跌幅{it['pct']:+.2f}%，"
                 f"成交额{it['amount'] / 1e8:.0f}亿元，开{it['open']:.2f}、高{it['high']:.2f}、低{it['low']:.2f}"
             )
+    if us:
+        d = us[0]["date"]
+        lines.append("")
+        lines.append(f"隔夜美股（{d}）收盘：")
+        for it in us:
+            lines.append(f"- {it['name']}：收{it['close']:.2f}，涨跌幅{it['pct']:+.2f}%")
     if shpan:
         lines.append("")
         lines.append("上一交易日收盘分析要点：")
@@ -147,10 +197,11 @@ def _format(indices: list, asia: list, shpan: str) -> str:
 def run(prev_day: str) -> dict:
     shpan = fetch_prev_shpan(prev_day) if prev_day else ""
     indices = fetch_prev_indices(prev_day) if prev_day else []
+    us = fetch_prev_us_indices(prev_day) if prev_day else []
     asia = fetch_asia_open()
-    text = _format(indices, asia, shpan)
+    text = _format(indices, asia, shpan, us)
     if text:
         print(f"[MARKET] 行情数据块已生成: {len(text)} 字符")
     else:
         print("[MARKET] 行情数据为空（上一交易日无收盘数据）")
-    return {"shpan": shpan, "indices": indices, "asia": asia, "text": text}
+    return {"shpan": shpan, "indices": indices, "us": us, "asia": asia, "text": text}

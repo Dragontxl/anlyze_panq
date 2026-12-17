@@ -357,6 +357,55 @@ def _ensure_asia_section(text: str, market_text: str) -> str:
     return "\n".join(block)
 
 
+def _ensure_us_section(text: str, market_text: str, raw_text: str = "") -> str:
+    """第四段缺少美股行情时，用隔夜美股真实数据自动补一条。
+
+    数据优先取结构化行情块「隔夜美股（…）收盘：」；行情接口失败时回退到原始信源里
+    的「美股三大指数」整句，保证第四节不因去重阶段丢弃行情而缺美股。
+    """
+    sec = _section(text, "四、", "五、")
+    if sec and any(k in sec for k in _US_MARKET_KEYS):
+        return text
+
+    body = ""
+    if market_text:
+        lines = market_text.splitlines()
+        idx = next((i for i, l in enumerate(lines) if "隔夜美股" in l), None)
+        if idx is not None:
+            parts = []
+            for l in lines[idx + 1:]:
+                if not l.strip().startswith("- "):
+                    break
+                m = re.match(r"(.+?)：收[\d.]+，涨跌幅([+-]?\d+\.\d+)%", l.strip()[2:].strip())
+                if m:
+                    pct = float(m.group(2))
+                    parts.append(f"{m.group(1)}{'涨' if pct >= 0 else '跌'}{abs(pct):.2f}%")
+            if parts:
+                body = "，".join(parts)
+    if not body and raw_text:
+        for line in raw_text.splitlines():
+            if "美股三大指数" in line:
+                body = re.sub(r"^\s*\d+[、.．]\s*", "", line.strip())
+                break
+    if not body:
+        return text
+
+    block = text.splitlines()
+    start = next((i for i, l in enumerate(block) if l.strip().startswith("四、")), None)
+    if start is None:
+        return text
+    end = next((i for i, l in enumerate(block) if i > start and l.strip().startswith("五、")), len(block))
+    seg = block[start:end]
+    numbers = [int(m.group(1)) for l in seg for m in [re.match(r"^\s*(\d+)\.", l)] if m]
+    num = (max(numbers) + 1) if numbers else 1
+    insert_at = end
+    while insert_at > start and not block[insert_at - 1].strip():
+        insert_at -= 1
+    block[insert_at:insert_at] = [f"{num}. 隔夜美股：{body}", ""]
+    print("[GEN][WARN] 模型漏写隔夜美股，已用真实行情补入第四段")
+    return "\n".join(block)
+
+
 # ---------- 方向一致性校验（负面事件的三方映射） ----------
 RISK_WORDS = (
     "辞职", "辞去", "辞任", "免职", "被查", "留置", "立案", "调查", "处罚", "罚款",
@@ -1033,6 +1082,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 上一交易日与亚太市场数据（真实行情）
 - 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
 - 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
+- 「国际市场与商品」必须写入隔夜美股三大指数（道指/纳指/标普500）收盘涨跌幅，数据取自下方「上一交易日市场数据」的「隔夜美股」区块，即使去重新闻未出现也不得省略；无该数据时才可省略。
 - 第四段严禁写「海外主要股指暂无显著异动」「相关品种价格保持平稳」这类无数据支撑的断言：没有对应品种数据就只写有数据的品种，全无数据则整段省略。
 
 # 用词与合规要求
@@ -1120,7 +1170,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 昨日个股异动（跌停/触及跌停，来自上一交易日 events 文档；"昨日调整明显方向/风险提示"唯一数据源）
 {events_ld_text}
 
-# 上一交易日市场数据（真实行情：指数收盘、市场情绪、亚太市场开盘；大势与宏观/国际市场必须以此为准）
+# 上一交易日市场数据（真实行情：A股指数收盘、市场情绪、隔夜美股、亚太市场开盘；大势与宏观/国际市场必须以此为准）
 {market_text or "（无数据）"}
 
 # 去重新闻（已跨源去重，每条标注首个信源）
@@ -1197,6 +1247,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
+
+    # 第四段隔夜美股兜底（去重常把「美股三大指数」当行情丢弃，需用真实数据补入）
+    text = _ensure_us_section(text, market_text, _raw_market_hint(fetch_result))
 
     # 头条兜底第二层：模型两版都漏写时，程序化补录并重编号（头条永不缺席）
     gaps = [g for g in _top_event_gaps(text, events) if g["critical"]]
