@@ -36,6 +36,11 @@ R2_ENDPOINT_URL = f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
 # R2 路径前缀
 BOARDSTIDUI_PREFIX = "boardstidui/"
 PQIAN_PREFIX = "pqian/"
+# 交易日标记：每个交易日写一个 {TRADING_DAY_PREFIX}{YYYYMMDD}.json，
+# 客户端据此在 9:15 判定「今天是交易日」，无需直连行情 K 线。
+# 非交易日不写（客户端按「无标记 = 非交易日」处理），由阿里云备份脚本兜底补写。
+TRADING_DAY_PREFIX = "meta/trading-day/"
+TRADING_DAY_CDN_BASE = "https://ashare.ldragon.xyz"
 BOARDS_MERGE_COUNT = int(_env("BOARDS_MERGE_COUNT", "20"))
 # 每个板块取跨交易日出现频次最高的活跃股上限（不足则取实际数量）
 BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "7"))

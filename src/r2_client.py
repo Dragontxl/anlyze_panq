@@ -23,6 +23,22 @@ def upload_file(local_path: str, key: str) -> None:
     print(f"[R2] 上传成功: {key}")
 
 
+def upload_json(obj: dict, key: str) -> None:
+    """上传 JSON 对象到 R2 指定 key（UTF-8 JSON，带 JSON Content-Type）。"""
+    import json
+
+    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    client = get_client()
+    client.put_object(
+        Bucket=config.R2_BUCKET_NAME,
+        Key=key,
+        Body=body,
+        ContentType="application/json; charset=utf-8",
+        CacheControl="public, max-age=60",
+    )
+    print(f"[R2] 上传成功: {key}")
+
+
 def download_file(key: str, local_path: str) -> None:
     """从 R2 下载 key 到本地。"""
     import os

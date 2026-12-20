@@ -60,10 +60,41 @@ def _stage(name: str, t0: float = None) -> float:
     return time.time()
 
 
+def _write_trading_day_marker(date8_val: str, cn_date_val: str) -> bool:
+    """尽早探测东财「财经早餐」并写交易日标记到 R2。
+
+    独立于 fetch.run 的后续抓取耗时，判出「今天是交易日」后立刻落盘，
+    保证 9:15 客户端能读到。失败或非交易日不写标记（客户端按「无标记=非交易日」
+    处理），由阿里云服务器 09:05 备份脚本幂等兜底补写。
+    """
+    try:
+        breakfast = fetch.find_eastmoney_breakfast(cn_date_val)
+        if not breakfast:
+            print(f"[MAIN] 交易日标记: 未找到「东方财富财经早餐 {cn_date_val}」，非交易日，不写标记。", flush=True)
+            return False
+        key = f"{config.TRADING_DAY_PREFIX}{date8_val}.json"
+        r2_client.upload_json({
+            "date": date8_val,
+            "trading": True,
+            "source": "panq",
+            "ts": int(time.time()),
+        }, key)
+        print(f"[MAIN] 交易日标记已写: {config.TRADING_DAY_CDN_BASE}/{key}", flush=True)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[MAIN] 交易日标记写入失败（不阻断流程）: {e}", flush=True)
+        return False
+
+
 def main():
     date8_val = date_utils.date8()
     cn_date_val = date_utils.cn_date()
     print(f"==== 盘前纪要生成 运行日期: {date8_val} ({cn_date_val}) ====", flush=True)
+
+    # ⓪.3 交易日标记：尽早探测并写 R2（独立于 fetch.run 耗时，供客户端 9:15 判定「今天是交易日」）
+    t0 = _stage("交易日标记")
+    _write_trading_day_marker(date8_val, cn_date_val)
+    _stage("交易日标记", t0)
 
     base = config.WORKSPACE_ROOT
     raw_dir = os.path.join(base, "pqian", "raw", date8_val)
