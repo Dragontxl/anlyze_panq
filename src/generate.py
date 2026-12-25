@@ -3,6 +3,7 @@ import os
 import re
 
 import agnes
+import announcements
 import boards
 import chain
 import config
@@ -294,26 +295,485 @@ def _template_leaks(text: str, template: str) -> list:
     return leaks
 
 
-def _filter_company_rows(text: str, poster_data: list) -> tuple:
-    """删除第三段「公司与个股」中不在公告数据内的公司行，返回 (文本, 删除行数)。"""
-    names = {a.get("股票名称") for a in (poster_data or []) if a.get("股票名称")}
-    if not names:
+def _norm_stock_name(name: str) -> str:
+    return re.sub(r"[\s\u3000]+", "", (name or "").replace("Ａ", "A").replace("＊", "*"))
+
+
+_COMPANY_CAT_RE = re.compile(
+    r"^(?:[-*#\s]*)(?:[一二三四五六七八九十]+[、.．]\s*|\d+[、.．]\s*)?"
+    r"[【\[（(]?\s*(日常公告|停复牌|地雷阵|异动公告)\s*[】\]）)]?\s*[:：]?$"
+)
+_COMPANY_LINE_RE = re.compile(r"^(?:[-*•·\s]+)?([^：:\t]{1,24})[：:]\s*(.+)$")
+
+
+def _detect_company_category(line: str):
+    s = (line or "").strip().replace("**", "").replace("__", "")
+    m = _COMPANY_CAT_RE.match(s)
+    return m.group(1) if m else None
+
+
+def _resolve_company_name(raw: str, exact_map: dict, loose_map: dict):
+    norm = _norm_stock_name(raw)
+    if not norm:
+        return None
+    if norm in exact_map:
+        return exact_map[norm]
+    key = norm.lstrip("*")
+    if key in loose_map:
+        return loose_map[key]
+    cands = {
+        canonical for k, canonical in exact_map.items()
+        if len(norm) >= 2 and (k.startswith(norm) or norm.startswith(k))
+    }
+    if len(cands) == 1:
+        return next(iter(cands))
+    return None
+
+
+def _select_company_announcements(poster_data: list) -> dict:
+    """程序化四分类并筛选展示条目（提示词与确定性兜底共用同一份结果）。"""
+    selected = announcements.select_announcements(poster_data or [])
+    if poster_data:
+        counts = {c: len(selected.get(c) or []) for c in announcements.CATEGORY_ORDER}
+        print(
+            f"[GEN] 公告预分类: 日常 {counts['日常公告']} / 停复牌 {counts['停复牌']} / "
+            f"地雷阵 {counts['地雷阵']} / 异动 {counts['异动公告']}",
+            flush=True,
+        )
+    return selected
+
+
+def _render_company_section(selected: dict) -> list:
+    """确定性渲染第三段四分类（兜底用）。"""
+    lines = ["三、公司与个股"]
+    for cat in announcements.CATEGORY_ORDER:
+        lines.append(f"【{cat}】")
+        items = (selected or {}).get(cat) or []
+        if not items:
+            lines.append("无")
+            continue
+        for ann in items:
+            line = announcements.one_liner(ann, cat)
+            if line:
+                lines.append(line)
+    return lines
+
+
+def _normalize_company_section(text: str, poster_data: list, selected: dict) -> tuple:
+    """规范化第三段「公司与个股」为四分类，并校验公司名必须来自 poster_data。
+
+    - 识别【日常公告/停复牌/地雷阵/异动公告】标题（容忍一、/1. 等写法）；
+    - 只保留「公司名：事件」且公司名可溯源到公告数据的行；
+    - 模型完全没按格式输出时，按预分类确定性重建第三段。
+    返回 (文本, 删除行数)。
+    """
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if re.match(r"^[ \t]*三、", l)), None)
+    hi = (
+        next((i for i, l in enumerate(lines) if i > lo and re.match(r"^[ \t]*[四]、", l)), len(lines))
+        if lo is not None else len(lines)
+    )
+    expect_tail = hi < len(lines)
+    had_section = lo is not None
+
+    def _replace_section(rendered: list):
+        nonlocal lines
+        block = rendered + ([""] if expect_tail else [])
+        if had_section:
+            lines[lo:hi] = block
+        else:
+            idx = next(
+                (i for i, l in enumerate(lines) if re.match(r"^[ \t]*[四]、", l)),
+                None,
+            )
+            if idx is not None:
+                lines[idx:idx] = block
+            else:
+                if lines and lines[-1].strip():
+                    lines.append("")
+                lines.extend(rendered)
+        return "\n".join(lines)
+
+    total_selected = sum(len(v or []) for v in (selected or {}).values())
+    if not poster_data or total_selected == 0:
+        if had_section:
+            print("[GEN][WARN] 公告数据为空，第三段已重置为「暂无重要公告」", flush=True)
+        return _replace_section(["三、公司与个股", "暂无重要公告"]), 0
+
+    exact_map, loose_map = {}, {}
+    for ann in poster_data or []:
+        name = (ann.get("股票名称") or "").strip()
+        if not name:
+            continue
+        key = _norm_stock_name(name)
+        if key:
+            exact_map[key] = name
+            loose_map.setdefault(key.lstrip("*"), name)
+
+    # 公司 → 可归属分类（用于纠正模型把公告放错分类）
+    allowed_cats = {}
+    for cat, items in announcements.classify_all(poster_data).items():
+        for ann in items:
+            name = (ann.get("股票名称") or "").strip()
+            if name:
+                allowed_cats.setdefault(_norm_stock_name(name), set()).add(cat)
+
+    buckets = {cat: [] for cat in announcements.CATEGORY_ORDER}
+    cur_cat = None
+    valid, dropped = 0, 0
+    drop_logs = []
+    moved = 0
+    if had_section:
+        for line in lines[lo + 1:hi]:
+            s = line.strip()
+            if not s:
+                continue
+            cat = _detect_company_category(s)
+            if cat:
+                cur_cat = cat
+                continue
+            s_clean = s.replace("**", "").replace("__", "").strip()
+            if s_clean in ("暂无重要公告", "无", "（无）", "(无)"):
+                continue
+            m = _COMPANY_LINE_RE.match(s_clean)
+            canonical = None
+            event = ""
+            if m:
+                raw_name, event = m.group(1).strip(), m.group(2).strip()
+                event = re.sub(r"\s+", " ", event)
+                if event and event not in ("无", "暂无"):
+                    canonical = _resolve_company_name(raw_name, exact_map, loose_map)
+            if not canonical:
+                dropped += 1
+                if len(drop_logs) < 6:
+                    drop_logs.append(s_clean[:60])
+                continue
+            allowed = allowed_cats.get(_norm_stock_name(canonical), set())
+            target = cur_cat
+            if target is None or (allowed and target not in allowed):
+                target = next((c for c in announcements.CATEGORY_ORDER if c in allowed), None) or cur_cat or announcements.CAT_DAILY
+                if cur_cat is not None and target != cur_cat:
+                    moved += 1
+            if not any(n == canonical and e == event for n, e in buckets[target]):
+                buckets[target].append((canonical, event))
+            valid += 1
+
+    if valid == 0:
+        print(
+            f"[GEN][WARN] 第三段无有效公告行（删除 {dropped} 行），已按公告数据确定性重建四分类",
+            flush=True,
+        )
+        return _replace_section(_render_company_section(selected)), dropped
+
+    # 模型漏写的分类：用程序预分类补全，保证四类覆盖
+    for cat in announcements.CATEGORY_ORDER:
+        if buckets[cat] or not (selected or {}).get(cat):
+            continue
+        for ann in selected[cat]:
+            line = announcements.one_liner(ann, cat)
+            m = _COMPANY_LINE_RE.match(line)
+            if m:
+                name, event = m.group(1).strip(), m.group(2).strip()
+                if name and event and not any(n == name for n, _ in buckets[cat]):
+                    buckets[cat].append((name, event))
+        if buckets[cat]:
+            print(f"[GEN][WARN] 第三段缺少【{cat}】，已按公告数据补入 {len(buckets[cat])} 条", flush=True)
+
+    rendered = ["三、公司与个股"]
+    for cat in announcements.CATEGORY_ORDER:
+        rendered.append(f"【{cat}】")
+        if buckets[cat]:
+            rendered.extend(f"{name}：{event}" for name, event in buckets[cat])
+        else:
+            rendered.append("无")
+
+    new_text = _replace_section(rendered)
+    if dropped:
+        for d in drop_logs:
+            print(f"[GEN][WARN] 第三段公司行缺少公告依据或格式无效，已删除: {d}")
+    if moved:
+        print(f"[GEN][WARN] 第三段 {moved} 条公告分类与公告数据不符，已归位")
+    print(
+        "[GEN] 第三段公告四分类规范化："
+        + " / ".join(f"{c} {len(buckets[c])}" for c in announcements.CATEGORY_ORDER),
+        flush=True,
+    )
+    return new_text, dropped
+
+
+def _apply_abnormal_downgrade(text: str, denials: list) -> tuple:
+    """异动公告联动校验：题材关联列表中的个股若被异动公告否认，移除并降级为风险提示。"""
+    if not denials:
         return text, 0
-    out, dropped, in_sec = [], 0, False
-    for line in text.splitlines():
-        if line.strip().startswith("三、公司与个股"):
-            in_sec = True
-        elif line.strip().startswith("四、"):
-            in_sec = False
-        if in_sec and "\t" in line:
-            cols = [c.strip() for c in line.split("\t")]
-            if len(cols) >= 3 and cols[0] not in ("公司", "股票名称"):
-                if cols[0] not in names and not any(cols[0].startswith(n) or n.startswith(cols[0]) for n in names):
-                    print(f"[GEN][WARN] 第三段公司缺少公告依据，已删除: {cols[0]}")
-                    dropped += 1
+    denied = {}
+    for d in denials:
+        name = (d.get("stock_name") or "").strip()
+        key = _norm_stock_name(name)
+        if not key:
+            continue
+        snippet = (d.get("snippet") or "异动公告提示相关题材无收入或收入占比极低").strip()
+        denied[key] = (name, snippet)
+    if not denied:
+        return text, 0
+
+    lines = text.splitlines()
+    total = 0
+    for lo, hi in reversed(_policy_item_spans(lines)):
+        hits = []
+        drop = set()
+        # 1) 个股表：移除被证伪的个股行；表内全被删则连同表头一起移除
+        for ts, te in _tables_in(lines, lo, hi):
+            kept_rows = 0
+            for k in range(ts + 1, te):
+                cols = [c.strip() for c in lines[k].split("\t")]
+                if not cols or not cols[0]:
                     continue
-        out.append(line)
-    return "\n".join(out), dropped
+                key = _norm_stock_name(cols[0])
+                if key in denied:
+                    nm, sn = denied[key]
+                    if nm not in [h[0] for h in hits]:
+                        hits.append((nm, sn))
+                    drop.add(k)
+                else:
+                    kept_rows += 1
+            if kept_rows == 0:
+                drop.add(ts)
+
+        # 2) 关联标的行：移除被证伪的个股
+        new_item = []
+        for k in range(lo, hi):
+            if k in drop:
+                continue
+            line = lines[k]
+            s = line.strip()
+            s_body = s.lstrip("-*•· ")
+            if s_body.startswith("关联标的"):
+                sep = "：" if "：" in s_body else (":" if ":" in s_body else "")
+                body = s_body.split(sep, 1)[1] if sep else s_body[len("关联标的"):]
+                remain = []
+                for tok in [t.strip() for t in re.split(r"[、,，/;；\s]+", body) if t.strip()]:
+                    key = _norm_stock_name(tok)
+                    if key in denied:
+                        nm, sn = denied[key]
+                        if nm not in [h[0] for h in hits]:
+                            hits.append((nm, sn))
+                    else:
+                        remain.append(tok)
+                if remain:
+                    new_item.append("关联标的：" + "、".join(remain))
+                continue
+            new_item.append(line)
+
+        if not hits:
+            lines[lo:hi] = new_item
+            hi = lo + len(new_item)
+            continue
+
+        phrases = []
+        for nm, sn in hits:
+            sn = re.sub(r"\s+", "", sn or "").strip("；;。，,")
+            if len(sn) > 110:
+                sn = sn[:110]
+            phrases.append(f"{nm}异动公告称：{sn}")
+        risk_add = "；".join(phrases)
+        risk_idx = next((i for i, l in enumerate(new_item) if "风险提示" in l), None)
+        if risk_idx is not None:
+            existing = new_item[risk_idx].rstrip()
+            if risk_add not in existing:
+                sep = "" if existing.endswith(("：", ":", "；", ";", "。")) else "；"
+                new_item[risk_idx] = existing + sep + risk_add
+        else:
+            pos = len(new_item)
+            while pos > 0 and not new_item[pos - 1].strip():
+                pos -= 1
+            new_item.insert(pos, f"⚠️ 风险提示：{risk_add}；相关题材关联需谨慎。")
+
+        lines[lo:hi] = new_item
+        hi = lo + len(new_item)
+        total += len(hits)
+        title = re.sub(r"^\d+[.、]\s*", "", lines[lo].strip()) if lo < len(lines) else ""
+        print(
+            f"[GEN][WARN] 异动公告证伪：{'、'.join(n for n, _ in hits)} 出现在《{title[:36]}》关联列表，"
+            "已从个股表/关联标的移除并降级为风险提示",
+            flush=True,
+        )
+    if total:
+        print(f"[GEN] 异动公告联动校验：共降级 {total} 个证伪标的", flush=True)
+    return "\n".join(lines), total
+
+
+_RELATED_STOP = {
+    "公司", "股份", "有限", "集团", "控股", "其他", "其它", "相关", "业务", "产品",
+    "项目", "公告", "投资", "发展", "科技", "电子", "材料", "设备", "行业", "市场",
+    "方案", "合作", "供应", "客户", "订单", "业绩", "增长", "回购", "减持", "增持",
+    "股票", "交易", "异常", "波动", "风险", "提示", "亿元", "万元", "同比", "环比",
+    "股东", "董事会", "子公司", "年度", "季度", "报告", "经营", "活动", "本次",
+    "目前", "以及", "通过", "进行", "实现", "推进", "持续", "进一步", "主要",
+    "重要", "重大", "事项", "情况", "影响", "预期", "已经", "开始", "其中",
+    "包括", "有限", "有限公司", "股份有限公司", "上市公司", "证券", "代码",
+}
+
+
+def _split_match_terms(text: str) -> list:
+    parts = re.split(r"[+、,/，；;\s（）()【】\[\]|:：]+", text or "")
+    return [p.strip() for p in parts if len(p.strip()) >= 2 and p.strip() not in _RELATED_STOP]
+
+
+def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: int = 6) -> list:
+    """把事件文本匹配到异动原因库/板块梯队中的同题材历史涨停股（可追溯来源）。"""
+    if not blob or not (yd_rows or board_records):
+        return []
+    blob_n = re.sub(r"\s+", "", blob).replace("Ａ", "A")
+    best = {}
+
+    def _upd(name, source, score, match, date="", tier=0):
+        if not name:
+            return
+        key = _norm_stock_name(name)
+        cur = best.get(key)
+        cand_key = (score, source == "板块梯队", date, tier)
+        cur_key = (
+            (cur["score"], cur["source"] == "板块梯队", cur.get("trade_date", ""), cur.get("tier", 0))
+            if cur else None
+        )
+        if cur is None or cand_key > cur_key:
+            best[key] = {
+                "stock_name": name,
+                "source": source,
+                "score": score,
+                "match": match,
+                "trade_date": date,
+                "tier": tier,
+            }
+
+    # 板块梯队：同题材历史涨停股
+    cutoff = boards.recent_cutoff(board_records) if board_records else ""
+    dates = [r.get("trade_date") or "" for r in (board_records or []) if r.get("trade_date")]
+    latest_date = max(dates) if dates else ""
+    for r in board_records or []:
+        name = (r.get("stock_name") or "").strip()
+        if not name:
+            continue
+        d = r.get("trade_date") or ""
+        if cutoff and d < cutoff:
+            continue
+        sector = (r.get("sector") or "").strip()
+        score, match = 0, ""
+        sector_n = re.sub(r"\s+", "", sector)
+        if len(sector_n) >= 2 and sector_n not in _RELATED_STOP and sector_n in blob_n:
+            s = 24 + min(len(sector_n), 6) * 2
+            if s > score:
+                score, match = s, sector_n
+        for tok in _split_match_terms(r.get("limit_up_reason") or ""):
+            tok_n = re.sub(r"\s+", "", tok)
+            if len(tok_n) >= 3 and tok_n not in _RELATED_STOP and tok_n in blob_n:
+                s = len(tok_n) * 10
+                if s > score:
+                    score, match = s, tok_n
+        if not score:
+            continue
+        tier_count = int(r["tier_count"]) if str(r.get("tier_count", "")).isdigit() else 0
+        score += min(tier_count, 5) * 2
+        if d == latest_date:
+            score += 3
+        name_n = re.sub(r"\s+", "", name)
+        if len(name_n) >= 2 and name_n in blob_n:
+            score += 30
+            match = match or name_n
+        _upd(name, "板块梯队", score, match or sector, d, tier_count)
+
+    # 异动原因库
+    for row in yd_rows or []:
+        name = (row.get("stock_name") or "").strip()
+        if not name:
+            continue
+        reason = row.get("reason") or ""
+        labels = row.get("labels") or []
+        if isinstance(labels, str):
+            labels = [labels]
+        score, match = 0, ""
+        terms = _split_match_terms(reason) + [str(l).strip() for l in labels if l]
+        terms += _tokenize_reason(reason)
+        for tok in terms:
+            tok_n = re.sub(r"\s+", "", tok)
+            if len(tok_n) >= 2 and tok_n not in _RELATED_STOP and tok_n in blob_n:
+                s = len(tok_n) * 10
+                if s > score:
+                    score, match = s, tok_n
+        name_n = re.sub(r"\s+", "", name)
+        if len(name_n) >= 2 and name_n in blob_n:
+            score += 40
+            match = match or name_n
+        if score:
+            _upd(name, "异动原因库", score, match)
+
+    items = list(best.values())
+    items.sort(
+        key=lambda x: (
+            x["score"],
+            x["source"] == "板块梯队",
+            x.get("trade_date", ""),
+            x.get("tier", 0),
+            x["stock_name"],
+        ),
+        reverse=True,
+    )
+    return items[:limit]
+
+
+def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit: int = 6) -> tuple:
+    """在「二、」每条事件下追加「关联标的」一行（确定性生成，模型不得自行补充）。"""
+    lines = text.splitlines()
+    sec_lo = next((i for i, l in enumerate(lines) if re.match(r"^[ \t]*二、", l)), None)
+    if sec_lo is None:
+        return text, 0
+    sec_hi = next(
+        (i for i, l in enumerate(lines) if i > sec_lo and re.match(r"^[ \t]*三、", l)),
+        len(lines),
+    )
+    # 清掉模型可能自行编写的关联标的行，统一由程序重建
+    lines = [
+        l for i, l in enumerate(lines)
+        if not (sec_lo <= i < sec_hi and l.strip().lstrip("-*•· ").startswith("关联标的"))
+    ]
+    spans = _policy_item_spans(lines)
+    attached = 0
+    for lo, hi in reversed(spans):
+        parts = []
+        for k in range(lo, hi):
+            raw = lines[k]
+            s = raw.strip()
+            if not s or "\t" in raw:
+                continue
+            if s.startswith(("影响指数", "关联标的", "⚠️", "风险提示", "替代方向", "股票名称")):
+                continue
+            if k == lo:
+                parts.append(re.sub(r"^\d+[.、]\s*", "", s))
+            else:
+                parts.append(s)
+        blob = "\n".join(parts)
+        matches = _match_related_stocks(blob, yd_rows, board_records, limit=limit)
+        if not matches:
+            continue
+        names = []
+        for m in matches:
+            n = m.get("stock_name")
+            if n and n not in names:
+                names.append(n)
+        if not names:
+            continue
+        line = "关联标的：" + "、".join(names)
+        pos = next((k + 1 for k in range(lo, hi) if "影响指数" in lines[k]), None)
+        if pos is None:
+            pos = lo + 1
+        lines.insert(pos, line)
+        attached += 1
+    if attached:
+        print(
+            f"[GEN] 关联标的：已为 {attached} 条事件补充（来源：板块梯队/异动原因库）",
+            flush=True,
+        )
+    return "\n".join(lines), attached
 
 
 def _ensure_asia_section(text: str, market_text: str) -> str:
@@ -604,7 +1064,17 @@ def _check_direction_consistency(text: str, pool: list) -> str:
             for k in range(lo, hi):
                 if lines[k] is not None and lines[k].strip():
                     pos = k + 1
-            lines.insert(pos, f"替代方向：{primary}同环节的竞争/可替代厂商，本次未匹配到可验证标的。")
+            has_related = any(
+                lines[k] is not None and lines[k].strip().startswith("关联标的")
+                for k in range(lo, hi)
+            )
+            if has_related:
+                lines.insert(
+                    pos,
+                    f"替代方向：{primary}同环节的竞争/可替代厂商，可结合本条目「关联标的」中的同题材历史涨停股观察。",
+                )
+            else:
+                lines.insert(pos, f"替代方向：{primary}同环节的竞争/可替代厂商，本次未匹配到可验证标的。")
             hi += 1
 
         # 6) 风险提示必须与本条主题同源
@@ -1022,13 +1492,44 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     events_ld = events_limit_down or []
     events_ld_text = "\n".join(events_ld) if events_ld else "（无跌停记录）"
 
+    # 公告程序化四分类 + 异动公告证伪（先于个股池构建：被证伪个股不再进入题材关联）
+    selected_announcements = _select_company_announcements(poster_data)
+    poster_text = (
+        announcements.format_for_prompt(selected_announcements)
+        if poster_data else "（无公告数据）"
+    )
+    abnormal_denials = announcements.denied_stocks(poster_data)
+    if abnormal_denials:
+        print(
+            f"[GEN] 异动公告证伪候选: {len(abnormal_denials)} 只（"
+            + "、".join(d.get("stock_name", "") for d in abnormal_denials[:8])
+            + "）",
+            flush=True,
+        )
+    denied_names = {
+        _norm_stock_name(d.get("stock_name")) for d in abnormal_denials
+        if d.get("stock_name")
+    }
+    if denied_names:
+        yd_effective = [
+            r for r in (yd_rows or [])
+            if _norm_stock_name(r.get("stock_name")) not in denied_names
+        ]
+        board_effective = [
+            r for r in (board_records or [])
+            if _norm_stock_name(r.get("stock_name")) not in denied_names
+        ]
+    else:
+        yd_effective = yd_rows or []
+        board_effective = board_records or []
+
     # 按新闻筛选相关板块个股，降低 token 量
-    relevant = boards.filter_by_news(board_records, news_text)
+    relevant = boards.filter_by_news(board_effective, news_text)
     import json
     boards_json = json.dumps(relevant, ensure_ascii=False, indent=2)
 
     # 强关联个股池（异动原因库 × 新闻）
-    pool = _build_relevance_pool(yd_rows or [], news_text, board_records)
+    pool = _build_relevance_pool(yd_effective, news_text, board_effective)
     pool_json = json.dumps(pool, ensure_ascii=False, indent=2)
 
     # 同板块对手候选（负面事件反向推导受益方时使用）
@@ -1036,7 +1537,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     peers_json = json.dumps(peers, ensure_ascii=False, indent=2) if peers else "（无候选）"
 
     # 产业链映射候选（全球级事件 → 光模块/CPO/光通信等受益环节）
-    chain_data = _build_chain_candidates(yd_rows or [], board_records, news_text)
+    chain_data = _build_chain_candidates(yd_effective, board_effective, news_text)
     chain_json = json.dumps(chain_data, ensure_ascii=False, indent=2) if chain_data else "（无）"
     chain_rule = ""
     if chain_data:
@@ -1053,14 +1554,6 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
             "严禁写入候选之外的个股，严禁编造代码。\n"
             "- 本规则仅在全球级利好事件下启用；事件为利空时不适用。\n\n"
         )
-
-    # 公告数据格式化（供"正面信息"/"负面信息"使用）
-    poster_lines = []
-    for ann in (poster_data or []):
-        poster_lines.append(
-            f"{ann.get('股票名称','')}\t{ann.get('公告标题','')}\t{ann.get('公告类型','')}"
-        )
-    poster_text = "\n".join(poster_lines) if poster_lines else "（无公告数据）"
 
     system = (
         "你是专业的 A 股盘前资讯分析师。请严格依据提供的去重新闻与板块梯队数据，"
@@ -1116,6 +1609,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 模板内容禁用：模板示例（下方「模板示例」段）仅提供版式参考，不得逐句复用其表述；任何与模板长句雷同的句子都视为错误。
 - 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
+- 关联标的行：每条「二、」事件条目下的「关联标的：…」由程序在生成后按异动原因库/板块梯队自动追加；模型不要自行编写「关联标的」行，也不得在正文中虚构该行之外的个股。
 
 # 负面事件的三方映射（强制，优先级仅低于标题日期）
 - 只要新闻主体出现负面（利空/偏空），必须把结论拆成「受损主体 + 承压方 + 受益方」三方，不得只写一句"影响有限"了事。
@@ -1142,12 +1636,15 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 表题一致：某主题个股表下的每只股，其「关注逻辑」必须与该主题直接相关；命中概念≠异动原因首词时，以命中概念为准；若个股命中的概念与当前主题表不符，则该股不应出现在此表（写入其命中概念对应的主题表）。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
 
-{chain_rule}# 正面/负面信息规则（第三段「公司与个股」）
-- 「正面信息」和「负面/需关注信息」必须且只能使用「公告数据」中的真实公司公告，严禁使用「个股关联池」（异动原因库）中的内容。
-- 表格第一列的公司名必须出现在「公告数据」中；不在其中的公司（包括关联池里带「公告Q1增长」等历史异动原因的个股）一律不得写入本段。
-- 「公告数据」的公告标题已包含季度口径（如「前三季度」「第三季度」），照标题表述，不得改写为「一季度」等过期口径。
-- 公告数据格式：股票名称\t公告标题\t公告类型。从中筛选利好/利空事件填入表格。
-- 若公告数据为空，该段写"暂无重要公告"即可，切勿编造。
+{chain_rule}# 公告四分类规则（第三段「公司与个股」）
+- 「公告数据」已由程序分为【日常公告】【停复牌】【地雷阵】【异动公告】四类并滤除法律意见书/会议通知/制度文件等噪音；第三段必须严格按这四类输出，顺序固定：
+  「三、公司与个股」→「【日常公告】」→「【停复牌】」→「【地雷阵】」→「【异动公告】」。
+- 每个分类下的每条公告独占一行，格式固定为「公司名称：事件」，不要用表格；某分类无内容时在该分类标题下写「无」。
+- 每条必须压成一句「主体+动作+金额/比例」：从公告标题（异动公告结合公告要点）提炼，保留标题/要点中的金额、比例、数量、日期等硬信息；原文没有金额/比例就不写，严禁编造数字。公告标题已含季度口径（如「前三季度」）时照写，不得改成过期口径。
+- 只能使用「公告数据」中的公告：公司名称必须与公告数据一致；严禁使用「个股关联池」（异动原因库）或板块梯队里的历史异动原因，严禁编造公告。
+- 异动公告必须写明公告对题材概念的澄清/否认要点（如「不涉及某业务」「相关收入占比极低/尚无收入」）；有「公告要点」时据其提炼，没有要点时只写标题事实，不得臆测。
+- 异动公告联动校验：若某公司出现在第二段个股表或关联列表中，但其异动公告澄清「不涉及相关业务 / 尚无相关收入 / 收入占比极低」，不得再把它作为该题材的受益或关注标的（程序还会在生成后强制移除并降级为风险提示）。
+- 若公告数据为空，第三段写「暂无重要公告」即可，切勿编造。
 
 # 模板示例（严格参照其结构与风格，仅参考版式，不要照搬其日期与内容）
 {template}
@@ -1164,7 +1661,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 产业链映射候选（新闻主体 → A股受益环节；候选来自异动原因库，含 stock_code/reason/recent/high_end）
 {chain_json}
 
-# 公告数据（东方财富公告 API，上个交易日15:00至当前的公司公告，含公告标题与类型）
+# 公告数据（东方财富公告 API，上个交易日15:00至当前；已由程序分为四类并筛除噪音，异动公告附公告要点）
 {poster_text}
 
 # 昨日个股异动（跌停/触及跌停，来自上一交易日 events 文档；"昨日调整明显方向/风险提示"唯一数据源）
@@ -1240,10 +1737,10 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     if dropped:
         print(f"[GEN][WARN] 已移除 {dropped} 行未替换的模板占位符")
 
-    # 第三段公司行必须来自公告数据（防止误用个股关联池历史原因）
-    text, dropped = _filter_company_rows(text, poster_data)
+    # 第三段公告四分类规范化 + 公司名必须来自公告数据（防止误用个股关联池历史原因）
+    text, dropped = _normalize_company_section(text, poster_data, selected_announcements)
     if dropped:
-        print(f"[GEN][WARN] 已移除 {dropped} 行无公告依据的公司行")
+        print(f"[GEN][WARN] 已移除 {dropped} 行无公告依据或格式无效的公司行")
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
@@ -1258,6 +1755,12 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         if injected:
             # 补录可能在二段末尾留下多余空行，统一收敛
             text = re.sub(r"\n{3,}", "\n\n", text)
+
+    # 异动公告联动校验：被异动公告证伪的题材关联标的降级为风险提示
+    text, downgraded = _apply_abnormal_downgrade(text, abnormal_denials)
+
+    # 二段每条事件下补「关联标的」一行（确定性取自异动原因库/板块梯队，排除被证伪标的）
+    text, attached = _attach_related_symbols(text, yd_effective, board_effective)
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)

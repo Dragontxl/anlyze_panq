@@ -1,12 +1,14 @@
 """东方财富公告爬取：获取倒数第二个交易日公告，落盘 poster.csv。"""
 import csv
 import os
+import re
 import time
 from datetime import datetime
 
 import requests
 
 import alert
+import announcements
 import config
 
 
@@ -65,6 +67,12 @@ ANNOUNCEMENT_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     "Referer": "https://data.eastmoney.com/notices/",
 }
+
+# 公告正文接口：用于抽取异动公告里的「不涉及/无收入/占比低」澄清要点
+ANNOUNCEMENT_CONTENT_URL = (
+    "https://np-cnotice-stock.eastmoney.com/api/content/ann"
+    "?art_code={art_code}&client_source=web&page_index={page_index}"
+)
 
 ANN_PAGE_SIZE = 50
 CSV_FIELDS = ["日期", "股票代码", "股票名称", "最新价", "涨跌幅", "公告标题", "公告链接", "公告类型"]
@@ -263,6 +271,75 @@ def _crawl_announcements(start_date: str, end_date: str, date8: str = "") -> lis
     return all_announcements
 
 
+def _art_code_from_link(link: str) -> str:
+    m = re.search(r"/ann/(AN[A-Za-z0-9]+)\.html", link or "")
+    return m.group(1) if m else ""
+
+
+def _fetch_announcement_summary(art_code: str) -> str:
+    """抓取单条公告正文并抽取要点（异动公告否认句优先）；失败返回空串。"""
+    texts = []
+    total_pages = 1
+    page = 1
+    while page <= min(total_pages, 2):
+        url = ANNOUNCEMENT_CONTENT_URL.format(art_code=art_code, page_index=page)
+        data = None
+        for attempt in (1, 2):
+            try:
+                resp = requests.get(url, headers=ANNOUNCEMENT_HEADERS, timeout=8)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    data = payload.get("data") or {}
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.4 * attempt)
+        if not data:
+            break
+        if page == 1:
+            try:
+                total_pages = max(1, min(int(data.get("page_size") or 1), 2))
+            except (TypeError, ValueError):
+                total_pages = 1
+        content = data.get("notice_content") or ""
+        if content:
+            texts.append(content)
+        if page >= total_pages:
+            break
+        page += 1
+        time.sleep(0.15)
+    if not texts:
+        return ""
+    return announcements.extract_abnormal_summary("\n".join(texts))
+
+
+def _enrich_abnormal_announcements(items: list) -> None:
+    """为异动公告补充「公告摘要」字段（只对异动公告发正文请求，失败不影响主流程）。"""
+    abnormal = [a for a in (items or []) if announcements.is_abnormal(a)]
+    if not abnormal:
+        return
+    ok = 0
+    deadline = time.time() + 75  # 整体预算，避免正文接口挂起拖慢主流程
+    attempted = 0
+    for ann in abnormal:
+        if time.time() >= deadline or attempted >= 20:
+            break
+        code = _art_code_from_link(ann.get("公告链接") or "")
+        if not code:
+            continue
+        attempted += 1
+        try:
+            summary = _fetch_announcement_summary(code)
+        except Exception as e:  # noqa: BLE001
+            print(f"[POSTER] 异动公告正文抓取失败 {code}: {e}")
+            summary = ""
+        if summary:
+            ann["公告摘要"] = summary
+            ok += 1
+        time.sleep(0.15)
+    print(f"[POSTER] 异动公告正文要点抽取: {ok}/{len(abnormal)} 条（请求 {attempted} 条）")
+
+
 # ---------- 主入口 ----------
 
 def run(date8: str, cn_date: str, poster_dir: str) -> list:
@@ -281,21 +358,24 @@ def run(date8: str, cn_date: str, poster_dir: str) -> list:
     print(f"[POSTER] 倒数第二个交易日: {second_last}, 今天: {today_str}")
 
     # 爬取公告
-    announcements = _crawl_announcements(second_last, today_str, date8)
-    print(f"[POSTER] 共爬取 {len(announcements)} 条公告")
+    poster_items = _crawl_announcements(second_last, today_str, date8)
+    print(f"[POSTER] 共爬取 {len(poster_items)} 条公告")
+
+    # 异动公告补充正文要点，供第三段分类与题材关联证伪使用
+    _enrich_abnormal_announcements(poster_items)
 
     # 写 CSV
     csv_path = os.path.join(poster_dir, f"{date8}_poster.csv")
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
-        for ann in announcements:
+        for ann in poster_items:
             writer.writerow({k: ann.get(k, "") for k in CSV_FIELDS})
     print(f"[POSTER] CSV 已保存: {csv_path}")
 
-    if not announcements:
+    if not poster_items:
         print("[POSTER] 无公告数据（仅写表头）")
     else:
-        print(f"[POSTER] === 公告爬取完成: {len(announcements)} 条 ===")
+        print(f"[POSTER] === 公告爬取完成: {len(poster_items)} 条 ===")
 
-    return announcements
+    return poster_items

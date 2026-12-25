@@ -53,6 +53,12 @@
 - 与本条主题无关的个股行、风险提示行会被删除（例如英伟达段混入「AI医疗」「机器狗」）。
 - 提示词同时提供「同板块对手候选」数据块，避免模型凭空回忆竞争对手。
 
+## 公告四分类、异动证伪与关联标的
+
+- **公告四分类**（`src/announcements.py`）：公告抓取后按 `公告类型` + `公告标题` 程序化分为「日常公告 / 停复牌 / 地雷阵 / 异动公告」，滤除法律意见书/会议通知/制度文件等噪音；同公司同分类择优去重，按分类配额送入提示词。第三段固定输出四分类（`公司：一句话事件`），生成后再做公司名溯源校验与缺类确定性补全。
+- **异动公告要点与证伪**：`poster.py` 对异动公告额外抓取公告正文，抽取「不涉及 / 无收入 / 占比极低」等澄清句写入 `公告摘要`。生成前先把被证伪个股从强关联池/板块梯队候选中剔除；生成后再校验第二段个股表与「关联标的」，命中则移除并降级到该条目的 `⚠️ 风险提示`。
+- **关联标的**：二段每条事件下由程序自动追加「关联标的：…」一行，候选只取自异动原因库（reason/labels）与板块梯队（最近 5 个交易日，按 sector/limit_up_reason 匹配），不交给模型自由发挥。
+
 ## 新闻重要性判别（`src/importance.py`）
 
 去重只负责合并同一事件，**模型输出顺序不能当作重要性**。`importance.rank()` 对每条去重事件独立打分并降序排列，生成提示词、头条覆盖校验、补录兜底都以该排序为准：
@@ -148,7 +154,7 @@ python src/main.py
 
 ```
 .github/workflows/daily_panq.yml
-src/{config,date_utils,r2_client,alert,agnes,fetch,dedup,importance,boards,chain,generate,main}.py
+src/{config,date_utils,r2_client,alert,agnes,fetch,dedup,importance,boards,chain,announcements,generate,main}.py
 templates/example_panq.txt
 requirements.txt
 ```
