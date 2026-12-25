@@ -43,7 +43,7 @@ TRADING_DAY_PREFIX = "meta/trading-day/"
 TRADING_DAY_CDN_BASE = "https://ashare.ldragon.xyz"
 BOARDS_MERGE_COUNT = int(_env("BOARDS_MERGE_COUNT", "20"))
 # 每个板块取跨交易日出现频次最高的活跃股上限（不足则取实际数量）
-BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "7"))
+BOARDS_TOP_N = int(_env("BOARDS_TOP_N", "8"))
 # 异动原因库（强关联个股池）
 YD_REASON_KEY = "yd_reason/yd_reason.csv"
 YD_POOL_MAX = int(_env("YD_POOL_MAX", "300"))

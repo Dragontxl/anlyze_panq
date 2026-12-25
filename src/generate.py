@@ -603,6 +603,7 @@ def _apply_abnormal_downgrade(text: str, denials: list) -> tuple:
 
 
 _RELATED_STOP = {
+    # 通用词/公告词
     "公司", "股份", "有限", "集团", "控股", "其他", "其它", "相关", "业务", "产品",
     "项目", "公告", "投资", "发展", "科技", "电子", "材料", "设备", "行业", "市场",
     "方案", "合作", "供应", "客户", "订单", "业绩", "增长", "回购", "减持", "增持",
@@ -610,8 +611,35 @@ _RELATED_STOP = {
     "股东", "董事会", "子公司", "年度", "季度", "报告", "经营", "活动", "本次",
     "目前", "以及", "通过", "进行", "实现", "推进", "持续", "进一步", "主要",
     "重要", "重大", "事项", "情况", "影响", "预期", "已经", "开始", "其中",
-    "包括", "有限", "有限公司", "股份有限公司", "上市公司", "证券", "代码",
+    "包括", "有限公司", "股份有限公司", "上市公司", "代码", "概念", "板块",
+    "方向", "主线", "催化", "政策", "产业", "经济", "宏观", "全球", "国际",
+    "国内", "我国", "国家", "政府", "部门", "要求", "支持", "推动", "加强",
+    "完善", "优化", "提升", "促进", "加快", "建设", "实施", "开展", "举行",
+    "召开", "发布", "表示", "指出", "认为", "预计", "上涨", "下跌", "涨幅",
+    "跌幅", "收涨", "收跌", "指数", "点位", "成交额", "资金", "工作", "会议",
+    # 金融/宏观/机构类，避免「中国人民银行」「西部证券」误命中
+    "银行", "人民银行", "中国人民银行", "央行", "证券", "保险", "基金", "期货",
+    "信托", "资本市场", "流动性", "债券", "国债", "收益率", "利率", "汇率",
+    "财政", "货币", "赤字", "赤字率", "证监会", "美联储", "加息", "降息",
+    "通胀", "关税", "特朗普", "美元", "人民币", "内需", "民间", "居民",
+    # 国家/地区名（纯地域标签不作为题材匹配；完整地域题材如「海南自贸港」不受影响）
+    "美国", "欧洲", "日本", "韩国", "俄罗斯", "乌克兰", "以色列", "伊朗", "古巴",
+    "中东", "地缘", "军事", "战争", "冲突", "避险",
+    "北京", "上海", "深圳", "广东", "广州", "浙江", "杭州", "江苏", "南京",
+    "山东", "四川", "成都", "湖北", "武汉", "湖南", "长沙", "河南", "郑州",
+    "河北", "福建", "厦门", "安徽", "合肥", "江西", "陕西", "西安", "重庆",
+    "天津", "海南", "新疆", "西藏", "云南", "贵州", "广西", "山西", "辽宁",
+    "沈阳", "大连", "吉林", "长春", "黑龙江", "哈尔滨", "内蒙古", "甘肃",
+    "兰州", "青海", "宁夏", "西部", "东部", "中部", "东北", "华北", "华东",
+    "华南", "西南", "西北", "长三角", "珠三角", "京津冀", "粤港澳",
 }
+
+# 机构/公司名后缀：命中词紧跟这些后缀时视为机构名的一部分（如「西部证券」中的「西部」）
+_ORG_SUFFIXES = (
+    "证券", "银行", "基金", "期货", "保险", "集团", "股份", "公司", "大学", "政府",
+    "委员会", "交易所", "协会", "研究院", "研究所", "医院", "时报", "日报", "新闻",
+    "财经", "早报", "晚报", "报", "局", "厅", "部", "委", "办", "行", "社", "台", "网",
+)
 
 
 def _split_match_terms(text: str) -> list:
@@ -619,21 +647,226 @@ def _split_match_terms(text: str) -> list:
     return [p.strip() for p in parts if len(p.strip()) >= 2 and p.strip() not in _RELATED_STOP]
 
 
-def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: int = 6) -> list:
-    """把事件文本匹配到异动原因库/板块梯队中的同题材历史涨停股（可追溯来源）。"""
-    if not blob or not (yd_rows or board_records):
+def _is_org_context(blob: str, term: str) -> bool:
+    """term 在 blob 中是否只作为机构/公司名的一部分出现。"""
+    start, found = 0, False
+    while True:
+        idx = blob.find(term, start)
+        if idx < 0:
+            break
+        found = True
+        after = blob[idx + len(term): idx + len(term) + 4]
+        before = blob[max(0, idx - 2): idx]
+        if term == "银行" and before in ("人民", "中国"):
+            start = idx + 1
+            continue
+        if not any(after.startswith(suf) for suf in _ORG_SUFFIXES):
+            return False
+        start = idx + 1
+    return found
+
+
+# ---------- 大概念下的子概念方向匹配 ----------
+# 新闻命中「人工智能」这类大概念只能确定候选池；具体方向（AIGC / AI4S / AI智能体 / AI安全 …）
+# 需要从候选股自身原因文本中抽取子概念，再与事件文本比对加权，避免同分时按名称截断。
+_DIR_SPLIT_RE = re.compile(r"[+、,/，；;（）()\s]+")
+_DIR_MAX_LEN = 12
+_DIR_NOISE_WORDS = (
+    "收购", "股权", "创始人", "入主", "增持", "减持", "回购", "中标", "合同", "签订",
+    "持股", "参股", "设立", "公告", "业绩", "预增", "扭亏", "摘帽", "更名", "重组",
+    "注入", "转让", "定增", "可转债", "亏损", "收窄", "增长", "合作", "投资", "拟",
+    "实控人", "控股", "子公司", "破产", "诉讼", "问询", "处罚", "解禁", "质押",
+    "冻结", "分红", "送转", "配股", "募资", "上市", "退市", "停牌", "概念", "方向",
+)
+_CN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _norm_match_text(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").lower().replace("ａ", "a")
+
+
+def _is_clean_direction_term(term: str) -> bool:
+    """子概念词条清洗：过滤公司行为/业绩类噪声、纯数字和停用词。"""
+    t = (term or "").strip()
+    if len(t) < 3 or len(t) > _DIR_MAX_LEN:
+        return False
+    if t.lower() in _RELATED_STOP:
+        return False
+    if any(w in t for w in _DIR_NOISE_WORDS):
+        return False
+    if "%" in t or "％" in t:
+        return False
+    if t.isdigit():
+        return False
+    return True
+
+
+def _build_subconcept_vocab(yd_rows: list, board_records: list) -> dict:
+    """从异动原因库/板块梯队中学习「大概念 → 子概念」词表。
+
+    只取原因片段中紧跟在概念标签后的部分（如「人工智能AIGC」→ AIGC），
+    按股票+原因去重（避免板块梯队与原因库重复计数），出现 ≥2 次才采用。
+    """
+    seen, counts = set(), {}
+    for row in list(yd_rows or []) + list(board_records or []):
+        reason = row.get("reason") or row.get("limit_up_reason") or ""
+        key = (row.get("stock_name") or "", reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        broads = row.get("labels")
+        if isinstance(broads, str):
+            broads = [broads]
+        if not broads:
+            broads = [row.get("sector")] if row.get("sector") else []
+        segs = [s.strip() for s in _DIR_SPLIT_RE.split(reason) if s.strip()]
+        for broad in broads:
+            b = str(broad).strip()
+            if not b:
+                continue
+            for seg in segs:
+                if seg.startswith(b) and len(seg) > len(b):
+                    tail = seg[len(b):].strip()
+                    if _is_clean_direction_term(tail):
+                        low = tail.lower()
+                        counts[low] = counts.get(low, 0) + 1
+    return {k: v for k, v in counts.items() if v >= 2}
+
+
+def _direction_terms(reason: str, broads: list, vocab: dict) -> list:
+    """候选股在自身大概念标签下的子概念方向词（如「人工智能AIGC」→ AIGC）。"""
+    segs = [s.strip() for s in _DIR_SPLIT_RE.split(reason or "") if s.strip()]
+    terms, seen = [], set()
+    for broad in broads or []:
+        b = str(broad).strip()
+        if not b:
+            continue
+        for seg in segs:
+            if seg.startswith(b) and len(seg) > len(b):
+                tail = seg[len(b):].strip()
+                if _is_clean_direction_term(tail) and tail.lower() not in seen:
+                    terms.append(tail)
+                    seen.add(tail.lower())
+    low = _norm_match_text(reason)
+    for v in vocab:
+        if v in low and v not in seen:
+            terms.append(v)
+            seen.add(v)
+    return terms
+
+
+def _match_direction(terms: list, news_n: str) -> tuple:
+    """子概念方向与事件文本比对，返回 (加分, 方向key, 命中词条, 命中方式)。
+
+    - 词条完整出现在事件文本：+(50 + 长度×10)；
+    - 否则只允许词条首/尾的 ≥3 个汉字片段命中（如「AI智能体」与「办公智能体」共享
+      「智能体」），+(30 + 片段长度×10)，避免「AI4」命中「AI4S」这类碎片。
+    """
+    best = (0, "", "", "")
+    for term in terms:
+        t_n = _norm_match_text(term)
+        if len(t_n) < 3:
+            continue
+        if t_n in news_n:
+            cand = (50 + len(t_n) * 10, t_n, term, "full")
+        else:
+            hit, kind = "", ""
+            for n in range(min(len(t_n) - 1, _DIR_MAX_LEN), 2, -1):
+                if t_n[-n:] in news_n:
+                    hit, kind = t_n[-n:], f"suffix:{n}"
+                    break
+            if not hit:
+                for n in range(min(len(t_n) - 1, _DIR_MAX_LEN), 2, -1):
+                    if t_n[:n] in news_n:
+                        hit, kind = t_n[:n], f"prefix:{n}"
+                        break
+            if not hit:
+                continue
+            if len(_CN_CHAR_RE.findall(hit)) < 3:
+                continue
+            cand = (30 + len(hit) * 10, hit, term, kind)
+        if cand[0] > best[0]:
+            best = cand
+    return best
+
+
+def _select_related(items: list, limit: int) -> list:
+    """方向优先且多方向轮流覆盖：避免单一子概念占满名额；不足时用大概念候选兜底。"""
+    groups, order, rest = {}, [], []
+    for it in items:
+        k = it.get("direction_key") or ""
+        if k:
+            if k not in groups:
+                groups[k] = []
+                order.append(k)
+            groups[k].append(it)
+        else:
+            rest.append(it)
+    picked, idx = [], {k: 0 for k in order}
+    while len(picked) < limit:
+        progressed = False
+        for k in order:
+            if len(picked) >= limit:
+                break
+            if idx[k] < len(groups[k]):
+                picked.append(groups[k][idx[k]])
+                idx[k] += 1
+                progressed = True
+        if not progressed:
+            break
+    for it in rest:
+        if len(picked) >= limit:
+            break
+        picked.append(it)
+    return picked[:limit]
+
+
+def _match_related_stocks(theme_blob: str, body_blob: str, yd_rows: list, board_records: list,
+                          limit: int = 8, vocab: dict = None) -> list:
+    """把事件匹配到异动原因库/板块梯队中的同题材历史涨停股（可追溯来源）。
+
+    - 2 字短词（如「银行」「北京」「西部」）只在事件标题/影响范围/板块影响中匹配，
+      避免正文里的「中国人民银行」「在北京召开」「西部证券」造成误命中；
+    - 3 字及以上题材词可在正文中匹配；
+    - 命中词若只是机构名的一部分（如「西部证券」中的「西部」）则跳过；
+    - 大概念命中确定候选池后，再用候选股自身的子概念（如人工智能下的 AIGC / AI4S /
+      AI安全）匹配事件文本并加权；方向命中者优先，且多个方向轮流覆盖。
+    """
+    if not (theme_blob or body_blob) or not (yd_rows or board_records):
         return []
-    blob_n = re.sub(r"\s+", "", blob).replace("Ａ", "A")
+    if vocab is None:
+        vocab = _build_subconcept_vocab(yd_rows, board_records)
+    theme_n = re.sub(r"\s+", "", theme_blob or "").replace("Ａ", "A")
+    body_n = re.sub(r"\s+", "", body_blob or "").replace("Ａ", "A")
+    news_n = _norm_match_text((theme_blob or "") + "\n" + (body_blob or ""))
     best = {}
 
-    def _upd(name, source, score, match, date="", tier=0):
+    def _match_term(tok: str):
+        tok_n = re.sub(r"\s+", "", tok or "")
+        if len(tok_n) < 2 or tok_n in _RELATED_STOP:
+            return 0, ""
+        score, match = 0, ""
+        if tok_n in theme_n and not _is_org_context(theme_n, tok_n):
+            score = len(tok_n) * 10 + 8
+            match = tok_n
+        if len(tok_n) >= 3 and tok_n in body_n and not _is_org_context(body_n, tok_n):
+            s = len(tok_n) * 10
+            if s > score:
+                score, match = s, tok_n
+        return score, match
+
+    def _upd(name, source, score, match, date="", tier=0,
+             dir_key="", dir_term="", dir_kind=""):
         if not name:
             return
         key = _norm_stock_name(name)
         cur = best.get(key)
-        cand_key = (score, source == "板块梯队", date, tier)
+        cand_key = (score, bool(dir_key), source == "板块梯队", date, tier)
         cur_key = (
-            (cur["score"], cur["source"] == "板块梯队", cur.get("trade_date", ""), cur.get("tier", 0))
+            (
+                cur["score"], bool(cur.get("direction_key")), cur["source"] == "板块梯队",
+                cur.get("trade_date", ""), cur.get("tier", 0),
+            )
             if cur else None
         )
         if cur is None or cand_key > cur_key:
@@ -642,6 +875,9 @@ def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: 
                 "source": source,
                 "score": score,
                 "match": match,
+                "direction_key": dir_key,
+                "direction": dir_term,
+                "direction_kind": dir_kind,
                 "trade_date": date,
                 "tier": tier,
             }
@@ -658,29 +894,27 @@ def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: 
         if cutoff and d < cutoff:
             continue
         sector = (r.get("sector") or "").strip()
-        score, match = 0, ""
-        sector_n = re.sub(r"\s+", "", sector)
-        if len(sector_n) >= 2 and sector_n not in _RELATED_STOP and sector_n in blob_n:
-            s = 24 + min(len(sector_n), 6) * 2
+        reason = r.get("limit_up_reason") or ""
+        score, match = _match_term(sector)
+        for tok in _split_match_terms(reason):
+            s, m = _match_term(tok)
             if s > score:
-                score, match = s, sector_n
-        for tok in _split_match_terms(r.get("limit_up_reason") or ""):
-            tok_n = re.sub(r"\s+", "", tok)
-            if len(tok_n) >= 3 and tok_n not in _RELATED_STOP and tok_n in blob_n:
-                s = len(tok_n) * 10
-                if s > score:
-                    score, match = s, tok_n
+                score, match = s, m
         if not score:
             continue
+        bonus, dkey, dterm, dkind = _match_direction(
+            _direction_terms(reason, [sector], vocab), news_n
+        )
+        score += bonus
         tier_count = int(r["tier_count"]) if str(r.get("tier_count", "")).isdigit() else 0
         score += min(tier_count, 5) * 2
         if d == latest_date:
             score += 3
         name_n = re.sub(r"\s+", "", name)
-        if len(name_n) >= 2 and name_n in blob_n:
+        if len(name_n) >= 2 and name_n in body_n:
             score += 30
             match = match or name_n
-        _upd(name, "板块梯队", score, match or sector, d, tier_count)
+        _upd(name, "板块梯队", score, match or sector, d, tier_count, dkey, dterm, dkind)
 
     # 异动原因库
     for row in yd_rows or []:
@@ -695,22 +929,27 @@ def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: 
         terms = _split_match_terms(reason) + [str(l).strip() for l in labels if l]
         terms += _tokenize_reason(reason)
         for tok in terms:
-            tok_n = re.sub(r"\s+", "", tok)
-            if len(tok_n) >= 2 and tok_n not in _RELATED_STOP and tok_n in blob_n:
-                s = len(tok_n) * 10
-                if s > score:
-                    score, match = s, tok_n
+            s, m = _match_term(tok)
+            if s > score:
+                score, match = s, m
+        if not score:
+            continue
+        bonus, dkey, dterm, dkind = _match_direction(
+            _direction_terms(reason, [str(l).strip() for l in labels if l], vocab), news_n
+        )
+        score += bonus
         name_n = re.sub(r"\s+", "", name)
-        if len(name_n) >= 2 and name_n in blob_n:
+        if len(name_n) >= 2 and name_n in body_n:
             score += 40
             match = match or name_n
-        if score:
-            _upd(name, "异动原因库", score, match)
+        _upd(name, "异动原因库", score, match,
+             dir_key=dkey, dir_term=dterm, dir_kind=dkind)
 
     items = list(best.values())
     items.sort(
         key=lambda x: (
             x["score"],
+            bool(x.get("direction_key")),
             x["source"] == "板块梯队",
             x.get("trade_date", ""),
             x.get("tier", 0),
@@ -718,10 +957,142 @@ def _match_related_stocks(blob: str, yd_rows: list, board_records: list, limit: 
         ),
         reverse=True,
     )
-    return items[:limit]
+    return _select_related(items, limit)
 
 
-def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit: int = 6) -> tuple:
+def _augment_boards_with_directions(relevant: list, board_records: list, news_text: str,
+                                    yd_rows: list, vocab: dict = None) -> tuple:
+    """把最近 N 个交易日中子概念方向命中当日新闻的板块梯队记录并入提示词候选。
+
+    大概念（如「人工智能」）只定候选池；方向命中的记录加上 direction_match=true 与
+    direction 字段，并在同板块内排到最前，避免只按最近交易日/连板高度挤掉方向股。
+    返回 (merged, 新增条数, 方向命中总数)。
+    """
+    if not board_records:
+        return list(relevant or []), 0, 0
+    if vocab is None:
+        vocab = _build_subconcept_vocab(yd_rows or [], board_records)
+    news_n = _norm_match_text(news_text)
+    cutoff = boards.recent_cutoff(board_records)
+    matched_sectors = {
+        s for s in {r.get("sector") for r in board_records if r.get("sector")}
+        if s and s in (news_text or "")
+    }
+    if not matched_sectors:
+        return list(relevant or []), 0, 0
+
+    def _dir_of(rec: dict):
+        sector = (rec.get("sector") or "").strip()
+        reason = rec.get("limit_up_reason") or ""
+        bonus, _key, term, kind = _match_direction(
+            _direction_terms(reason, [sector], vocab), news_n
+        )
+        if bonus <= 0:
+            return None
+        return bonus, term, kind
+
+    # 最近 N 日方向命中记录：同板块同股票取最新一条
+    dir_recs = {}
+    for rec in board_records:
+        d = rec.get("trade_date") or ""
+        if cutoff and d < cutoff:
+            continue
+        sector = (rec.get("sector") or "").strip()
+        if sector not in matched_sectors:
+            continue
+        info = _dir_of(rec)
+        if not info:
+            continue
+        key = (sector, rec.get("stock_code") or rec.get("stock_name"))
+        prev = dir_recs.get(key)
+        if prev is None or (d, info[0]) > (prev[0].get("trade_date") or "", prev[1][0]):
+            dir_recs[key] = (rec, info)
+
+    picked, order_keys = {}, []
+    for rec in relevant or []:
+        item = dict(rec)
+        sector = (item.get("sector") or "").strip()
+        key = (sector, item.get("stock_code") or item.get("stock_name"))
+        if key not in picked:
+            picked[key] = (item, 0, False)
+            order_keys.append(key)
+
+    dir_count = added_count = 0
+    for key, (rec, info) in dir_recs.items():
+        bonus, term, kind = info
+        dir_count += 1
+        item = dict(rec)
+        item["direction_match"] = True
+        item["direction"] = term
+        item["direction_kind"] = kind
+        if key in picked:
+            old_item, _, _ = picked[key]
+            old_info = _dir_of(old_item)
+            if old_info:
+                old_item["direction_match"] = True
+                old_item["direction"] = old_info[1]
+                old_item["direction_kind"] = old_info[2]
+                picked[key] = (old_item, old_info[0], True)
+            else:
+                picked[key] = (item, bonus, True)
+        else:
+            picked[key] = (item, bonus, True)
+            order_keys.append(key)
+            added_count += 1
+
+    by_sector, sector_order = {}, []
+    for key in order_keys:
+        item, bonus, is_dir = picked[key]
+        sector = (item.get("sector") or "").strip()
+        if sector not in by_sector:
+            by_sector[sector] = []
+            sector_order.append(sector)
+        by_sector[sector].append((item, bonus, is_dir))
+    merged = []
+    for sector in sector_order:
+        rows = by_sector[sector]
+        dir_rows = [x for x in rows if x[2]]
+        other_rows = [x for x in rows if not x[2]]
+
+        def _dir_sort(x):
+            it = x[0]
+            tc = int(it["tier_count"]) if str(it.get("tier_count", "")).isdigit() else 0
+            return (x[1], it.get("trade_date") or "", tc)
+
+        dir_rows.sort(key=_dir_sort, reverse=True)
+        merged.extend(it for it, _, _ in dir_rows)
+        merged.extend(it for it, _, _ in other_rows)
+    return merged, added_count, dir_count
+
+
+def _event_blobs(lines: list, lo: int, hi: int) -> tuple:
+    """从事件条目 [lo, hi) 中提取标题/影响范围（theme）与正文（body）文本。"""
+    theme_parts, body_parts = [], []
+    for k in range(lo, hi):
+        raw = lines[k]
+        s = raw.strip()
+        if not s or "\t" in raw:
+            continue
+        s_clean = s.strip("*").strip()
+        if s_clean.startswith(("关联标的", "⚠️", "风险提示", "替代方向", "股票名称")):
+            continue
+        if k == lo:
+            title = re.sub(r"^\d+[.、]\s*", "", s_clean)
+            theme_parts.append(title)
+            body_parts.append(title)
+            continue
+        if "影响指数" in s_clean or "影响范围" in s_clean:
+            theme_parts.append(s_clean)
+            continue
+        if s_clean.startswith("板块影响"):
+            theme_parts.append(s_clean)
+            body_parts.append(s_clean)
+            continue
+        body_parts.append(s_clean)
+    return "\n".join(theme_parts), "\n".join(body_parts)
+
+
+def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit: int = 8) -> tuple:
     """在「二、」每条事件下追加「关联标的」一行（确定性生成，模型不得自行补充）。"""
     lines = text.splitlines()
     sec_lo = next((i for i, l in enumerate(lines) if re.match(r"^[ \t]*二、", l)), None)
@@ -737,22 +1108,13 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit
         if not (sec_lo <= i < sec_hi and l.strip().lstrip("-*•· ").startswith("关联标的"))
     ]
     spans = _policy_item_spans(lines)
+    vocab = _build_subconcept_vocab(yd_rows, board_records)
     attached = 0
     for lo, hi in reversed(spans):
-        parts = []
-        for k in range(lo, hi):
-            raw = lines[k]
-            s = raw.strip()
-            if not s or "\t" in raw:
-                continue
-            if s.startswith(("影响指数", "关联标的", "⚠️", "风险提示", "替代方向", "股票名称")):
-                continue
-            if k == lo:
-                parts.append(re.sub(r"^\d+[.、]\s*", "", s))
-            else:
-                parts.append(s)
-        blob = "\n".join(parts)
-        matches = _match_related_stocks(blob, yd_rows, board_records, limit=limit)
+        theme_blob, body_blob = _event_blobs(lines, lo, hi)
+        matches = _match_related_stocks(
+            theme_blob, body_blob, yd_rows, board_records, limit=limit, vocab=vocab
+        )
         if not matches:
             continue
         names = []
@@ -770,7 +1132,7 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit
         attached += 1
     if attached:
         print(
-            f"[GEN] 关联标的：已为 {attached} 条事件补充（来源：板块梯队/异动原因库）",
+            f"[GEN] 关联标的：已为 {attached} 条事件补充（来源：板块梯队/异动原因库，子概念方向优先）",
             flush=True,
         )
     return "\n".join(lines), attached
@@ -929,6 +1291,165 @@ def _tables_in(lines: list, lo: int, hi: int) -> list:
         else:
             i += 1
     return out
+
+
+_ALIGN_TABLE_MAX_ROWS = 8
+
+
+def _recent_board_by_name(board_records: list) -> dict:
+    """最近 N 个交易日每只股票最新一条板块梯队记录（按规范化股票名索引）。"""
+    if not board_records:
+        return {}
+    cutoff = boards.recent_cutoff(board_records)
+    latest = {}
+    for rec in board_records:
+        key = _norm_stock_name(rec.get("stock_name"))
+        if not key:
+            continue
+        d = rec.get("trade_date") or ""
+        if cutoff and d < cutoff:
+            continue
+        cur = latest.get(key)
+        if cur is None or d > (cur.get("trade_date") or ""):
+            latest[key] = rec
+    return latest
+
+
+def _fmt_recent_perf(rec: dict) -> str:
+    """板块梯队记录的「近期表现」格式：X天X板（M/D）。"""
+    tier = (rec.get("tier") or "").strip()
+    if not tier:
+        tc = rec.get("tier_count")
+        if str(tc).isdigit() and int(tc) > 0:
+            tier = f"{tc}天{tc}板"
+        else:
+            tier = "涨停"
+    d = (rec.get("trade_date") or "").strip()
+    if len(d) == 8 and d.isdigit():
+        d = f"{int(d[4:6])}/{int(d[6:8])}"
+    return f"{tier}（{d}）" if d else tier
+
+
+def _direction_display_logic(m: dict) -> str:
+    """把子概念方向匹配结果转成「关注逻辑」展示文本（如 人工智能AIGC）。"""
+    broad = (m.get("match") or "").strip()
+    dterm = (m.get("direction") or m.get("direction_key") or "").strip()
+    if broad and dterm and not _norm_match_text(dterm).startswith(_norm_match_text(broad)):
+        return broad + dterm
+    return dterm or broad
+
+
+def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
+                                  pool: list = None, vocab: dict = None) -> tuple:
+    """生成后表格方向兜底：事件存在子概念方向匹配时，校正个股表方向。
+
+    - 仅处理利好/中性事件的「关注逻辑」表；利空/偏空事件由 _check_direction_consistency 处理；
+    - 事件无任何子概念方向匹配时保留模型原表（大概念兜底）；
+    - 保留方向一致行，删除同大概念但方向不符行；优先用「有近期涨停记录的方向候选」或
+      「强关联池方向候选」补位，补位后仍为空则删除整张表并整理空行。
+    返回 (text, 发生校正的事件数)。
+    """
+    lines = text.splitlines()
+    if vocab is None:
+        vocab = _build_subconcept_vocab(yd_rows, board_records)
+    strong_names = {
+        _norm_stock_name(p.get("stock_name"))
+        for p in (pool or [])
+        if p.get("pool_type") in ("strong-entity", "strong-loc") and p.get("stock_name")
+    }
+    recent_board = _recent_board_by_name(board_records)
+    removed_rows = added_rows = dropped_tables = fixed_events = 0
+
+    for lo, hi in reversed(_policy_item_spans(lines)):
+        body = "\n".join(lines[lo:hi])
+        m = re.search(r"影响指数[：:]\s*\**\s*([^|*\n]+)", body)
+        level = m.group(1).strip() if m else ""
+        if not level or any(k in level for k in NEG_LEVELS):
+            continue
+        tables = _tables_in(lines, lo, hi)
+        if not tables:
+            continue
+        theme_blob, body_blob = _event_blobs(lines, lo, hi)
+        if not (theme_blob or body_blob):
+            continue
+        matches = _match_related_stocks(
+            theme_blob, body_blob, yd_rows, board_records, limit=1000, vocab=vocab
+        )
+        dir_matches = [it for it in matches if it.get("direction_key")]
+        if not dir_matches:
+            continue
+        dir_info = {}
+        for it in dir_matches:
+            key = _norm_stock_name(it.get("stock_name"))
+            if key and key not in dir_info:
+                dir_info[key] = it
+
+        event_changed = False
+        for ts, te in reversed(tables):
+            header = [c.strip() for c in lines[ts].split("\t")]
+            if len(header) < 3 or "关注逻辑" not in header[-1]:
+                continue
+            kept = []
+            for k in range(ts + 1, te):
+                cols = [c.strip() for c in lines[k].split("\t")]
+                if not cols or not cols[0]:
+                    continue
+                name = cols[0]
+                key = _norm_stock_name(name)
+                if key in dir_info:
+                    perf = cols[1] if len(cols) > 1 else ""
+                    logic = cols[-1] if len(cols) > 2 else ""
+                    hit = _norm_match_text(
+                        dir_info[key].get("direction_key") or dir_info[key].get("direction") or ""
+                    )
+                    if hit and hit not in _norm_match_text(logic):
+                        logic = _direction_display_logic(dir_info[key])
+                    kept.append((name, perf, logic))
+                else:
+                    removed_rows += 1
+                    event_changed = True
+
+            existing = {_norm_stock_name(n) for n, _, _ in kept}
+            for it in dir_matches:
+                if len(kept) >= _ALIGN_TABLE_MAX_ROWS:
+                    break
+                name = (it.get("stock_name") or "").strip()
+                key = _norm_stock_name(name)
+                if not key or key in existing:
+                    continue
+                rec = recent_board.get(key)
+                if rec is not None:
+                    perf = _fmt_recent_perf(rec)
+                elif key in strong_names:
+                    perf = "强关联"
+                else:
+                    continue
+                kept.append((name, perf, _direction_display_logic(it)))
+                existing.add(key)
+                added_rows += 1
+                event_changed = True
+
+            if not kept:
+                lines[ts:te] = []
+                dropped_tables += 1
+                event_changed = True
+            else:
+                new_block = [lines[ts]] + [f"{n}\t{p}\t{l}" for n, p, l in kept]
+                if new_block != lines[ts:te]:
+                    lines[ts:te] = new_block
+                    event_changed = True
+        if event_changed:
+            fixed_events += 1
+
+    if not fixed_events:
+        return text, 0
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+    print(
+        f"[GEN] 表格方向对齐：{fixed_events} 条事件的个股表已按子概念方向校正"
+        f"（删除方向不符 {removed_rows} 行，补入同方向 {added_rows} 行，删除空表 {dropped_tables} 处）",
+        flush=True,
+    )
+    return out, fixed_events
 
 
 def _check_direction_consistency(text: str, pool: list) -> str:
@@ -1525,6 +2046,16 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 按新闻筛选相关板块个股，降低 token 量
     relevant = boards.filter_by_news(board_effective, news_text)
+    # 大概念定候选池、子概念定方向：把最近 N 日方向命中的板块记录并入提示词候选并优先排列
+    relevant, dir_added, dir_total = _augment_boards_with_directions(
+        relevant, board_effective, news_text, yd_effective
+    )
+    if dir_total:
+        print(
+            f"[GEN] 板块梯队方向候选：子概念方向命中 {dir_total} 条"
+            f"（新增 {dir_added} 条，已优先排入提示词）",
+            flush=True,
+        )
     import json
     boards_json = json.dumps(relevant, ensure_ascii=False, indent=2)
 
@@ -1600,7 +2131,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
 - 影响指数校准：涉及全球 AI/半导体龙头、主要指数级别波动的重大变化，不得因 A 股无直接标的而降级为「中性」；若板块梯队/个股关联池中存在算力、PCB、液冷、光模块、服务器等产业链映射，按「重大利好/重大利空」评估。
 - 事件性质决定方向（硬约束，不得用主观理由改判）：人事变动（辞职/辞任/免职/被查/失联）、立案调查、处罚、诉讼、账户冻结、减持、业绩下滑/亏损/终止、事故/召回、退市 → 影响指数只能取「一般利空」「重大利空」或「中性」；此类事件严禁标注「利好」，也不得用「属正常治理安排」「影响有限」「不改基本面」等理由改判。
-- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」与「产业链映射候选」给出板块中容易大涨（尤其涨停）的个股；若两者都无相关个股，则不列个股（严禁自行补充或联网检索）。对特定板块利空时，按下方「负面事件的三方映射」处理。
+- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」与「产业链映射候选」给出板块中容易大涨（尤其涨停）的个股；若两者都无相关个股，则不列个股（严禁自行补充或联网检索）。事件存在明确子概念方向时，优先选板块梯队中 direction_match=true 且方向一致的个股，不得只按连板高度罗列同大概念下方向不符的个股。对特定板块利空时，按下方「负面事件的三方映射」处理。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 美股强制写入：若当日新闻出现美股三大指数、费城半导体指数或龙头科技股的涨跌幅，必须写入「国际市场与商品」的美股条目；该类数据与该事件在「重大产业与政策」中是否已提及无关。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
@@ -1636,6 +2167,14 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 表题一致：某主题个股表下的每只股，其「关注逻辑」必须与该主题直接相关；命中概念≠异动原因首词时，以命中概念为准；若个股命中的概念与当前主题表不符，则该股不应出现在此表（写入其命中概念对应的主题表）。
 - 仅泛概念重合（同属"机器人"概念但无主体/地域直接关联）不算强关联，不得置顶。
 
+# 板块子概念方向规则（强制，优先级高于连板高度排序）
+- 大概念（如「人工智能」）只用于确定候选池；同属大概念下的子概念方向（如 AIGC / AI安全 / AI教育 / AI4S / AI编程 / AI营销 / AI智能体 等）才决定个股与事件的匹配方向。
+- 「板块梯队数据」中 direction_match=true 表示该记录的 limit_up_reason 含与当日某条新闻一致的子概念方向，direction 为命中的子方向词条（如 AIGC / AI4S / AI医疗智能体）；这是全局标注，不等于命中本条事件，必须再用本条事件的标题/正文/影响范围核对 direction 与 limit_up_reason。未标注记录仅属大概念泛匹配。
+- 当事件标题/正文/影响范围出现明确子概念方向时，该事件个股表必须优先列 direction_match=true 且 direction / limit_up_reason 与事件方向一致的个股，关注逻辑必须写与事件一致的子方向（如「人工智能AIGC」「人工智能AI4S」「人工智能AI医疗智能体」）。
+- 禁止只按连板高度或涨停强度罗列同属大概念但方向不符的个股（例如事件方向为 AIGC / 办公智能体 / AI4S，却把「人工智能AI安全」的连板股列进表格）；方向不符的个股即使连板更高也不得优先列出。
+- 仅当方向一致候选不足时，才可用同大概念的其他涨停股兜底，且关注逻辑不得虚构事件未涉及的方向。
+- 表格中的个股及关注逻辑必须与本条「关联标的」同方向口径（关联标的由程序按同一子概念方向逻辑生成）；程序在生成后还会校验并替换方向不符的表格行。
+
 {chain_rule}# 公告四分类规则（第三段「公司与个股」）
 - 「公告数据」已由程序分为【日常公告】【停复牌】【地雷阵】【异动公告】四类并滤除法律意见书/会议通知/制度文件等噪音；第三段必须严格按这四类输出，顺序固定：
   「三、公司与个股」→「【日常公告】」→「【停复牌】」→「【地雷阵】」→「【异动公告】」。
@@ -1649,7 +2188,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 # 模板示例（严格参照其结构与风格，仅参考版式，不要照搬其日期与内容）
 {template}
 
-# 板块梯队数据（JSON，仅含最近 {config.BOARDS_RECENT_DAYS} 个交易日的活跃涨停个股，供你关联个股使用）
+# 板块梯队数据（JSON，仅含最近 {config.BOARDS_RECENT_DAYS} 个交易日的活跃涨停个股，供你关联个股使用；含 direction_match=true 的记录表示其涨停原因含与当日新闻一致的子概念方向，direction 为命中的子方向词条）
 {boards_json}
 
 # 个股关联池（异动原因库，命中当日新闻；reason 为其历史异动原因，labels 为概念标签）
@@ -1761,6 +2300,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 二段每条事件下补「关联标的」一行（确定性取自异动原因库/板块梯队，排除被证伪标的）
     text, attached = _attach_related_symbols(text, yd_effective, board_effective)
+
+    # 表格方向兜底：事件有子概念方向匹配时，删除同大概念但方向不符的行并补入同方向候选
+    text, aligned = _align_tables_with_directions(text, yd_effective, board_effective, pool)
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)
