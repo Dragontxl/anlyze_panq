@@ -31,14 +31,7 @@ KLINE_HEADERS = {
     "x-auth-type": "ths",
     "x-auth-version": "1.0",
     "x-fuyao-auth": config.THS_FUYAO_AUTH,
-    "sw8": (
-        "REDACTED"
-        "REDACTED"
-        "REDACTED"
-        "REDACTED"
-        "REDACTED"
-        "REDACTED"
-    ),
+    "sw8": os.environ.get("THS_SW8", ""),
 }
 
 KLINE_PAYLOAD = {
