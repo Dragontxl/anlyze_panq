@@ -9,3 +9,4 @@ __pycache__/
 # 本地密钥（含真实 Secret，严禁提交）
 scripts/secrets.local.json
 secrets.local.json
+/README.md
