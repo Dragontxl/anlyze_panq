@@ -669,6 +669,7 @@ def _is_org_context(blob: str, term: str) -> bool:
 # ---------- 大概念下的子概念方向匹配 ----------
 # 新闻命中「人工智能」这类大概念只能确定候选池；具体方向（AIGC / AI4S / AI智能体 / AI安全 …）
 # 需要从候选股自身原因文本中抽取子概念，再与事件文本比对加权，避免同分时按名称截断。
+_RELATED_MATCH_LIMIT = 8  # 关联标的与事件表格共用的同源候选上限
 _DIR_SPLIT_RE = re.compile(r"[+、,/，；;（）()\s]+")
 _DIR_MAX_LEN = 12
 _DIR_NOISE_WORDS = (
@@ -790,39 +791,111 @@ def _match_direction(terms: list, news_n: str) -> tuple:
     return best
 
 
-def _select_related(items: list, limit: int) -> list:
-    """方向优先且多方向轮流覆盖：避免单一子概念占满名额；不足时用大概念候选兜底。"""
-    groups, order, rest = {}, [], []
+def _topic_variant(a: str, b: str) -> bool:
+    """两个命中主题词是否属于同一主题的变体（如 锂电/锂电池/电池、人工智能/人工智能产业）。"""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    diff = len(long_) - len(short)
+    if diff <= 0 or diff > 2:
+        return False
+    # 2 字词只合并仅多 1 字的变体（锂电/锂电池、电池/锂电池），避免「智能」误并「人工智能」/「智能制造」
+    if len(short) <= 2 and diff > 1:
+        return False
+    return long_.startswith(short) or long_.endswith(short)
+
+
+def _group_topic_items(items: list) -> list:
+    """按命中主题词分组并合并同题变体；组顺序按该主题最佳候选的全局排序。"""
+    raw_keys = []
+    for it in items:
+        m = _norm_match_text(it.get("match") or "")
+        if m and m not in raw_keys:
+            raw_keys.append(m)
+    parent = {k: k for k in raw_keys}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i, a in enumerate(raw_keys):
+        for b in raw_keys[i + 1:]:
+            if _topic_variant(a, b):
+                union(a, b)
+
+    groups, order = {}, []
+    for it in items:
+        m = _norm_match_text(it.get("match") or "")
+        root = find(m) if m else ""
+        if root not in groups:
+            groups[root] = []
+            order.append(root)
+        groups[root].append(it)
+    return [groups[r] for r in order]
+
+
+def _topic_stream(items: list):
+    """同一主题内：先按子概念方向轮流覆盖，所有方向耗尽后才用无方向候选兜底。"""
+    dirs, dir_order, rest = {}, [], []
     for it in items:
         k = it.get("direction_key") or ""
         if k:
-            if k not in groups:
-                groups[k] = []
-                order.append(k)
-            groups[k].append(it)
+            if k not in dirs:
+                dirs[k] = []
+                dir_order.append(k)
+            dirs[k].append(it)
         else:
             rest.append(it)
-    picked, idx = [], {k: 0 for k in order}
-    while len(picked) < limit:
+    idx = {k: 0 for k in dir_order}
+    while True:
         progressed = False
-        for k in order:
-            if len(picked) >= limit:
-                break
-            if idx[k] < len(groups[k]):
-                picked.append(groups[k][idx[k]])
+        for k in dir_order:
+            if idx[k] < len(dirs[k]):
+                yield dirs[k][idx[k]]
                 idx[k] += 1
                 progressed = True
         if not progressed:
             break
     for it in rest:
-        if len(picked) >= limit:
+        yield it
+
+
+def _select_related(items: list, limit: int) -> list:
+    """两层轮转覆盖：外层按命中主题轮流覆盖，内层按子概念方向轮流；保证多主题事件各分支都有名额。"""
+    if not items or limit <= 0:
+        return []
+    streams = [_topic_stream(group) for group in _group_topic_items(items)]
+    picked = []
+    while len(picked) < limit and streams:
+        progressed = False
+        alive = []
+        for st in streams:
+            if len(picked) >= limit:
+                alive.append(st)
+                continue
+            try:
+                picked.append(next(st))
+                progressed = True
+                alive.append(st)
+            except StopIteration:
+                pass
+        streams = alive
+        if not progressed:
             break
-        picked.append(it)
     return picked[:limit]
 
 
 def _match_related_stocks(theme_blob: str, body_blob: str, yd_rows: list, board_records: list,
-                          limit: int = 8, vocab: dict = None) -> list:
+                          limit: int = _RELATED_MATCH_LIMIT, vocab: dict = None) -> list:
     """把事件匹配到异动原因库/板块梯队中的同题材历史涨停股（可追溯来源）。
 
     - 2 字短词（如「银行」「北京」「西部」）只在事件标题/影响范围/板块影响中匹配，
@@ -830,7 +903,9 @@ def _match_related_stocks(theme_blob: str, body_blob: str, yd_rows: list, board_
     - 3 字及以上题材词可在正文中匹配；
     - 命中词若只是机构名的一部分（如「西部证券」中的「西部」）则跳过；
     - 大概念命中确定候选池后，再用候选股自身的子概念（如人工智能下的 AIGC / AI4S /
-      AI安全）匹配事件文本并加权；方向命中者优先，且多个方向轮流覆盖。
+      AI安全）匹配事件文本并加权；方向命中者优先，且多个方向轮流覆盖；
+    - 事件同时命中多个主题（如光伏 / 锂电池 / 智能制造）时，外层按主题轮流覆盖，
+      同主题变体（锂电 / 锂电池 / 电池）合并，避免单一主题挤占全部名额。
     """
     if not (theme_blob or body_blob) or not (yd_rows or board_records):
         return []
@@ -1092,7 +1167,8 @@ def _event_blobs(lines: list, lo: int, hi: int) -> tuple:
     return "\n".join(theme_parts), "\n".join(body_parts)
 
 
-def _attach_related_symbols(text: str, yd_rows: list, board_records: list, limit: int = 8) -> tuple:
+def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
+                            limit: int = _RELATED_MATCH_LIMIT) -> tuple:
     """在「二、」每条事件下追加「关联标的」一行（确定性生成，模型不得自行补充）。"""
     lines = text.splitlines()
     sec_lo = next((i for i, l in enumerate(lines) if re.match(r"^[ \t]*二、", l)), None)
@@ -1293,7 +1369,7 @@ def _tables_in(lines: list, lo: int, hi: int) -> list:
     return out
 
 
-_ALIGN_TABLE_MAX_ROWS = 8
+_ALIGN_TABLE_MAX_ROWS = _RELATED_MATCH_LIMIT
 
 
 def _recent_board_by_name(board_records: list) -> dict:
@@ -1341,13 +1417,14 @@ def _direction_display_logic(m: dict) -> str:
 
 def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
                                   pool: list = None, vocab: dict = None) -> tuple:
-    """生成后表格方向兜底：事件存在子概念方向匹配时，校正个股表方向。
+    """生成后表格与「关联标的」融合：用同一候选列表重建事件个股表。
 
     - 仅处理利好/中性事件的「关注逻辑」表；利空/偏空事件由 _check_direction_consistency 处理；
-    - 事件无任何子概念方向匹配时保留模型原表（大概念兜底）；
-    - 保留方向一致行，删除同大概念但方向不符行；优先用「有近期涨停记录的方向候选」或
-      「强关联池方向候选」补位，补位后仍为空则删除整张表并整理空行。
-    返回 (text, 发生校正的事件数)。
+    - 候选与「关联标的」共用 `_match_related_stocks` 的同一次匹配逻辑与同一上限（8 只），
+      表格顺序与关联标的一致，彻底移除模型跨事件/跨概念混入的个股行；
+    - 近期表现：板块梯队有近期记录 → X天X板（M/D）；强关联池 → 强关联；其余 → 异动关联；
+    - 关联标的无候选时保留原表不动；已有行若关注逻辑已含命中方向/概念则沿用。
+    返回 (text, 发生改动的事件数)。
     """
     lines = text.splitlines()
     if vocab is None:
@@ -1366,78 +1443,86 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
         level = m.group(1).strip() if m else ""
         if not level or any(k in level for k in NEG_LEVELS):
             continue
-        tables = _tables_in(lines, lo, hi)
-        if not tables:
+        logic_tables = []
+        for ts, te in _tables_in(lines, lo, hi):
+            header = [c.strip() for c in lines[ts].split("\t")]
+            if len(header) >= 3 and "关注逻辑" in header[-1]:
+                logic_tables.append((ts, te))
+        if not logic_tables:
             continue
         theme_blob, body_blob = _event_blobs(lines, lo, hi)
         if not (theme_blob or body_blob):
             continue
         matches = _match_related_stocks(
-            theme_blob, body_blob, yd_rows, board_records, limit=1000, vocab=vocab
+            theme_blob, body_blob, yd_rows, board_records,
+            limit=_ALIGN_TABLE_MAX_ROWS, vocab=vocab,
         )
-        dir_matches = [it for it in matches if it.get("direction_key")]
-        if not dir_matches:
+        if not matches:
             continue
-        dir_info = {}
-        for it in dir_matches:
-            key = _norm_stock_name(it.get("stock_name"))
-            if key and key not in dir_info:
-                dir_info[key] = it
 
-        event_changed = False
-        for ts, te in reversed(tables):
-            header = [c.strip() for c in lines[ts].split("\t")]
-            if len(header) < 3 or "关注逻辑" not in header[-1]:
-                continue
-            kept = []
+        # 现有所有关注逻辑表的行（用于沿用有效逻辑、统计增删）
+        existing_rows = {}
+        old_names = set()
+        for ts, te in logic_tables:
             for k in range(ts + 1, te):
                 cols = [c.strip() for c in lines[k].split("\t")]
                 if not cols or not cols[0]:
                     continue
                 name = cols[0]
                 key = _norm_stock_name(name)
-                if key in dir_info:
-                    perf = cols[1] if len(cols) > 1 else ""
-                    logic = cols[-1] if len(cols) > 2 else ""
-                    hit = _norm_match_text(
-                        dir_info[key].get("direction_key") or dir_info[key].get("direction") or ""
+                if not key:
+                    continue
+                old_names.add(key)
+                if key not in existing_rows:
+                    existing_rows[key] = (
+                        cols[1] if len(cols) > 1 else "",
+                        cols[-1] if len(cols) > 2 else "",
                     )
-                    if hit and hit not in _norm_match_text(logic):
-                        logic = _direction_display_logic(dir_info[key])
-                    kept.append((name, perf, logic))
-                else:
-                    removed_rows += 1
-                    event_changed = True
 
-            existing = {_norm_stock_name(n) for n, _, _ in kept}
-            for it in dir_matches:
-                if len(kept) >= _ALIGN_TABLE_MAX_ROWS:
-                    break
-                name = (it.get("stock_name") or "").strip()
-                key = _norm_stock_name(name)
-                if not key or key in existing:
-                    continue
-                rec = recent_board.get(key)
-                if rec is not None:
-                    perf = _fmt_recent_perf(rec)
-                elif key in strong_names:
-                    perf = "强关联"
-                else:
-                    continue
-                kept.append((name, perf, _direction_display_logic(it)))
-                existing.add(key)
-                added_rows += 1
-                event_changed = True
-
-            if not kept:
-                lines[ts:te] = []
-                dropped_tables += 1
-                event_changed = True
+        rows, seen = [], set()
+        for it in matches:
+            name = (it.get("stock_name") or "").strip()
+            key = _norm_stock_name(name)
+            if not name or not key or key in seen:
+                continue
+            rec = recent_board.get(key)
+            if rec is not None:
+                perf = _fmt_recent_perf(rec)
+            elif key in strong_names:
+                perf = "强关联"
             else:
-                new_block = [lines[ts]] + [f"{n}\t{p}\t{l}" for n, p, l in kept]
-                if new_block != lines[ts:te]:
-                    lines[ts:te] = new_block
-                    event_changed = True
+                perf = "异动关联"
+            logic = _direction_display_logic(it)
+            hit = _norm_match_text(
+                it.get("direction_key") or it.get("direction") or it.get("match") or ""
+            )
+            old = existing_rows.get(key)
+            if old and hit and hit in _norm_match_text(old[1]):
+                logic = old[1]
+            if not logic:
+                logic = it.get("match") or "异动关联"
+            rows.append((name, perf, logic))
+            seen.add(key)
+            if len(rows) >= _ALIGN_TABLE_MAX_ROWS:
+                break
+        if not rows:
+            continue
+
+        new_names = seen
+        removed_rows += len([k for k in old_names if k not in new_names])
+        added_rows += len([k for k in new_names if k not in old_names])
+
+        event_changed = False
+        main_ts, main_te = logic_tables[0]
+        # 同一事件只保留第一张关注逻辑表，重复表删除，避免两处列表再次不一致
+        for ts, te in reversed(logic_tables[1:]):
+            lines[ts:te] = []
+            dropped_tables += 1
+            event_changed = True
+        new_block = [lines[main_ts]] + [f"{n}\t{p}\t{l}" for n, p, l in rows]
+        if new_block != lines[main_ts:main_te]:
+            lines[main_ts:main_te] = new_block
+            event_changed = True
         if event_changed:
             fixed_events += 1
 
@@ -1445,8 +1530,8 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
         return text, 0
     out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
     print(
-        f"[GEN] 表格方向对齐：{fixed_events} 条事件的个股表已按子概念方向校正"
-        f"（删除方向不符 {removed_rows} 行，补入同方向 {added_rows} 行，删除空表 {dropped_tables} 处）",
+        f"[GEN] 表格与关联标的融合：{fixed_events} 条事件的个股表已按同一候选重建"
+        f"（移除不符旧行 {removed_rows} 行，补入同源候选 {added_rows} 行，合并重复表 {dropped_tables} 处）",
         flush=True,
     )
     return out, fixed_events
@@ -2139,8 +2224,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 模板骨架约束：模板示例中的 `<......>` 均为待填占位符，必须替换为当日真实内容；严禁把尖括号占位符本身、或占位符内的说明文字（如「取自当日新闻」）输出到纪要中。模板中的段落顺序与表格列名可以沿用，其余文字一律全新撰写。
 - 模板内容禁用：模板示例（下方「模板示例」段）仅提供版式参考，不得逐句复用其表述；任何与模板长句雷同的句子都视为错误。
 - 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
-- 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。
-- 关联标的行：每条「二、」事件条目下的「关联标的：…」由程序在生成后按异动原因库/板块梯队自动追加；模型不要自行编写「关联标的」行，也不得在正文中虚构该行之外的个股。
+- 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。仅当候选来自异动原因库且最近 5 个交易日无涨停记录、也不属于强关联池时，近期表现写「异动关联」；严禁编造日期或连板数。
+- 关联标的行与表格同源：每条「二、」事件条目下的「关联标的：…」由程序在生成后按异动原因库/板块梯队自动追加；模型不要自行编写「关联标的」行，个股表必须直接使用同一批候选（顺序与关联标的一致），严禁从其他事件或板块混入个股；程序生成后会按同一候选列表重建表格。
 
 # 负面事件的三方映射（强制，优先级仅低于标题日期）
 - 只要新闻主体出现负面（利空/偏空），必须把结论拆成「受损主体 + 承压方 + 受益方」三方，不得只写一句"影响有限"了事。
@@ -2173,7 +2258,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 当事件标题/正文/影响范围出现明确子概念方向时，该事件个股表必须优先列 direction_match=true 且 direction / limit_up_reason 与事件方向一致的个股，关注逻辑必须写与事件一致的子方向（如「人工智能AIGC」「人工智能AI4S」「人工智能AI医疗智能体」）。
 - 禁止只按连板高度或涨停强度罗列同属大概念但方向不符的个股（例如事件方向为 AIGC / 办公智能体 / AI4S，却把「人工智能AI安全」的连板股列进表格）；方向不符的个股即使连板更高也不得优先列出。
 - 仅当方向一致候选不足时，才可用同大概念的其他涨停股兜底，且关注逻辑不得虚构事件未涉及的方向。
-- 表格中的个股及关注逻辑必须与本条「关联标的」同方向口径（关联标的由程序按同一子概念方向逻辑生成）；程序在生成后还会校验并替换方向不符的表格行。
+- 表格中的个股必须与本条「关联标的」完全同源同序（同一候选列表，最多 8 只），关注逻辑与事件方向一致；严禁从其他事件或板块引入个股（如本条讲智能制造，却列 AI安全、电池碳酸锂或其他主题的强关联股）。若本条新闻同时涉及多个主题分支（如光伏、锂电池、智能制造），关联标的与表格须覆盖各分支，不得只列单一分支。程序在生成后会以关联标的同一候选列表重建/校正表格。
 
 {chain_rule}# 公告四分类规则（第三段「公司与个股」）
 - 「公告数据」已由程序分为【日常公告】【停复牌】【地雷阵】【异动公告】四类并滤除法律意见书/会议通知/制度文件等噪音；第三段必须严格按这四类输出，顺序固定：
