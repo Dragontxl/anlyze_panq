@@ -1,0 +1,384 @@
+"""百度文心预研：对「可能刺激个股涨停」的盘前新闻，先让文心给出个股清单，供生成阶段的大模型使用。
+
+链路（main.py 在板块梯队合并之后、生成纪要之前调用 enrich()）：
+  1. select_events() 用可复核规则排除「只利好大盘 / 泛泛板块」的新闻与利空新闻，按重要性顺序挑出可能刺激个股涨停的事件；
+  2. build_question() 为每条事件构造与 chatbaidu 项目一致的格式约束提示词（只输出“股票名称：关注原因”、最多 N 条、总字数不超过 M 字）；
+  3. 通过 node 子进程调用 chatbaidu 项目的 src/bridge.js（Playwright 驱动文心网页版）：
+     - 本机：复用持久化登录态目录（chatbaidu/data/baidu-profile，npm run login 生成）；
+     - 流水线：用 WENXIN_COOKIES_FILE 指向的 Cookie JSON（GitHub Secret WENXIN_COOKIES_JSON 写出），注入全新浏览器上下文；
+  4. parse_picks() 把文心回复解析成 picks 写入报告（落盘 pqian/wenxin/<date8>_wenxin.json，由 main.py 上传 R2）。
+
+任何一步失败（未找到 chatbaidu / node / 登录态、登录失效、游客登录墙、超时、风控无有效回答）都只记录原因并返回空 picks；
+generate.run() 拿不到文心结果时自然沿用 panq 原有方法（板块梯队 + 异动原因库 + 产业链映射），即备用方案。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import chain
+import config
+import importance
+
+# 负面词：标题出现（或正文开头出现）即视为利空/风险事件，不交给文心；利空事件仍由 panq 原有方法处理
+NEGATIVE_WORDS = (
+    "减持", "处罚", "立案", "下修", "召回", "下滑", "亏损", "制裁", "退市", "停产",
+    "造假", "暴跌", "辞职", "辞任", "免职", "被查", "失联", "退单", "跌停", "降价",
+    "价格战", "产能过剩", "禁令", "反倾销", "诉讼", "冻结", "事故", "终止", "违规",
+)
+
+_META_WORDS = re.compile(r"(方向|标的|关注|如下|以下|总结|结论|逻辑|股票|个股|梯队|板块|思路|建议|原因|映射)")
+
+
+def resolve_chatbaidu_dir() -> str:
+    """定位 chatbaidu 项目（含 src/bridge.js）：优先环境变量 CHATBAIDU_DIR，其次仓库同级/上级目录。"""
+    root = config.WORKSPACE_ROOT
+    cands = []
+    if config.CHATBAIDU_DIR:
+        cands.append(config.CHATBAIDU_DIR)
+    cands += [
+        os.path.join(os.path.dirname(root), "chatbaidu"),
+        os.path.join(os.path.dirname(os.path.dirname(root)), "chatbaidu"),
+        os.path.join(root, "chatbaidu"),
+        # 仓库内同步的运行时副本（GitHub Actions 上没有本机 chatbaidu 时使用）
+        os.path.join(root, "tools", "chatbaidu"),
+    ]
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, "src", "bridge.js")):
+            return os.path.abspath(c)
+    return ""
+
+
+def sector_names(board_records: list) -> set:
+    """板块梯队里出现过的板块名（含「A+B」组合拆分后的子名），用于判断新闻是否落到具体板块。"""
+    names = set()
+    for r in board_records or []:
+        s = (r.get("sector") or "").strip()
+        if len(s) >= 2:
+            names.add(s)
+        for part in re.split(r"[+、/，,]", s):
+            part = part.strip()
+            if len(part) >= 2:
+                names.add(part)
+    return names
+
+
+def select_events(events: list, board_records: list = None, limit: int = None,
+                  skipped: list = None) -> list:
+    """挑选「需要文心先给个股清单」的事件（按传入的重要性顺序）。
+
+    排除（写入 skipped，便于日志核对）：
+      - 含负面词的利空/风险事件（交回 panq 原有方法做承压/受益映射）；
+      - 宏观/大盘级（命中 importance.MACRO_TERMS 且无具体主线）→ 只利好大盘，不列个股；
+      - 泛板块级（命中 importance.INDUSTRY_TERMS 且无具体主线）→ 泛泛板块利好，不列个股；
+      - 单一个股公告（标题命中 importance.SINGLE_TERMS 且无具体主线）；
+      - 无具体受益主线（既无产业链映射、无板块梯队候选，也无全球龙头）。
+    具体主线 = 命中 chain 规则 / 板块梯队板块名 / 全球龙头。
+    返回 [{"idx": 事件序号(1起), "event": 事件, "title", "tags": [命中信号]}]。
+    """
+    limit = config.WENXIN_MAX_EVENTS if limit is None else limit
+    if limit <= 0:
+        return []
+    sectors = sector_names(board_records)
+    picked = []
+    for idx, e in enumerate(events or [], 1):
+        title = (e.get("title") or "").strip()
+        if not title:
+            continue
+        detail = (e.get("detail") or e.get("summary") or "")
+        blob = f"{title} {detail}"
+
+        neg = next((w for w in NEGATIVE_WORDS if w in title), None) or next(
+            (w for w in NEGATIVE_WORDS if w in detail[:120]), None
+        )
+        if neg:
+            if skipped is not None:
+                skipped.append({"idx": idx, "title": title, "reason": f"含负面词「{neg}」"})
+            continue
+
+        tags = []
+        rules = chain.match(blob)
+        if rules:
+            tags.append("产业链:" + "/".join(r["name"] for r in rules))
+        hit_sectors = sorted({s for s in sectors if s in blob}, key=len, reverse=True)
+        if hit_sectors:
+            tags.append("板块:" + "/".join(hit_sectors[:2]))
+        if any(k in blob for k in importance.GLOBAL_LEADER_TERMS):
+            tags.append("全球龙头")
+
+        if not tags:
+            macro = next((k for k in importance.MACRO_TERMS if k in blob), None)
+            industry = next((k for k in importance.INDUSTRY_TERMS if k in blob), None)
+            single = next((k for k in importance.SINGLE_TERMS if k in title), None)
+            if macro:
+                why = f"宏观/大盘级（{macro}）"
+            elif industry:
+                why = f"泛板块级（{industry}）"
+            elif single:
+                why = f"单一个股公告（{single}）"
+            else:
+                why = "无具体受益主线"
+            if skipped is not None:
+                skipped.append({"idx": idx, "title": title, "reason": why})
+            continue
+
+        picked.append({"idx": idx, "event": e, "title": title, "tags": tags})
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def _recent_hint(blob: str, board_records: list, max_n: int = 8) -> str:
+    """该事件对应板块最近 N 日涨停/异动个股（板块梯队数据），作为「近期市场表现」的参考线索。"""
+    if not board_records:
+        return ""
+    sectors = [s for s in sector_names(board_records) if s in blob]
+    if not sectors:
+        return ""
+    dates = sorted({r.get("trade_date") or "" for r in board_records if r.get("trade_date")})
+    if not dates:
+        return ""
+    cutoff = dates[-min(len(dates), config.BOARDS_RECENT_DAYS)]
+    best = {}
+    for r in board_records:
+        if (r.get("sector") or "").strip() not in sectors:
+            continue
+        d = r.get("trade_date") or ""
+        if cutoff and d < cutoff:
+            continue
+        name = (r.get("stock_name") or "").strip()
+        if not name or "ST" in name.upper():
+            continue
+        cur = best.get(name)
+        if cur is None or d > (cur.get("trade_date") or ""):
+            best[name] = r
+    if not best:
+        return ""
+    rows = sorted(best.values(), key=lambda r: (r.get("trade_date") or ""), reverse=True)[:max_n]
+    parts = []
+    for r in rows:
+        d = r.get("trade_date") or ""
+        md = f"{int(d[4:6])}/{int(d[6:8])}" if len(d) == 8 and d.isdigit() else d
+        tier = (r.get("tier") or "").strip() or "涨停"
+        parts.append(f"{r.get('stock_name', '')} {tier}（{md}）")
+    return "、".join(parts)
+
+
+def build_question(event: dict, board_records: list = None) -> str:
+    """构造发给文心的盘前新闻提问（与 chatbaidu/questions.txt 的格式约束一致）。"""
+    title = (event.get("title") or "").strip()
+    detail = re.sub(r"\s+", " ", event.get("detail") or event.get("summary") or "").strip()
+    if len(detail) > 600:
+        detail = detail[:600].rstrip("，。；、,; ") + "…"
+    head = title if title.endswith(("。", "！", "？", "；")) else title + "。"
+    body = f"{head}{detail}" if detail else head
+    hint = _recent_hint(f"{title} {detail}", board_records or [])
+    if hint:
+        body += f"（参考：该主题近几日涨停/异动个股：{hint}，请结合最新市场表现判断，不限于此列表。）"
+    tail = (
+        "这是一条盘前新闻，请结合新闻内容和个股近期的市场表现（如近期涨跌幅、量能变化、是否已连板或出现异动）"
+        "分析可能刺激今天哪些股票涨停。请给出股票名称和简要的关注原因。回复必须严格遵守以下格式："
+        f"只输出股票条目，每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；每条原因尽量简短；"
+        f"全文（含标点）不超过{config.WENXIN_MAX_CHARS}字；不要输出开场白、标题、编号、表格、总结、风险提示或免责声明，"
+        "不要输出条目以外的任何文字。"
+    )
+    return body + tail
+
+
+def parse_picks(answer: str) -> list:
+    """解析文心回复里的「股票名称：关注原因」条目，返回 [{"name","reason"}]（去重、剔除元信息行/ST、按上限截断）。"""
+    picks, seen = [], set()
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().replace("**", "").replace("`", "")
+        line = re.sub(r"^(?:[-*•>]|\d+[.、)])\s*", "", line).strip()
+        m = re.match(r"^([^：:。！？；，\s]{2,16})[：:]\s*(\S.*)$", line)
+        if not m:
+            continue
+        name = re.sub(r"[（(].*?[）)]", "", m.group(1)).strip()
+        reason = re.sub(r"\s+", " ", m.group(2)).strip()
+        if len(name) < 2 or _META_WORDS.search(name):
+            continue
+        if re.search(r"[A-Za-z0-9]{4,}", name) or "ST" in name.upper():
+            continue
+        # 不是个股的泛称（如“英伟达概念股”“半导体板块”“AI算力方向”）不是股票名称
+        if re.search(r"(概念|板块|题材|产业链|方向|指数|ETF|基金)", name):
+            continue
+        if not reason or name in seen:
+            continue
+        seen.add(name)
+        picks.append({"name": name, "reason": reason[:60]})
+        if len(picks) >= config.WENXIN_MAX_ITEMS:
+            break
+    return picks
+
+
+def _parse_stdout(text: str):
+    for line in reversed((text or "").strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+def prompt_block(items: list) -> str:
+    """把已整理好的文心事件清单（generate._wenxin_items 的输出）转成注入生成提示词的片段。"""
+    if not items:
+        return ""
+    lines = [
+        "# 文心预研结果（程序已先请百度文心针对下方可能刺激个股涨停的新闻给出个股清单，可直接使用）",
+        "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容与个股近期市场表现给出“股票名称：关注原因”。",
+        "- 这些个股属于允许的数据源：对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
+        "「关注逻辑」直接采用文心给出的关注原因（可精简，不得改变原意）；"
+        "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录写「强关联」或「文心关注」。",
+        "- 文心只提供个股与关注方向：事件的影响指数（利好/利空）与影响范围仍按新闻原文判断，不得因文心回复把利空当利好。",
+        "- 文心未列个股的事件（或未出现在本段的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股。",
+    ]
+    for it in items:
+        lines.append("")
+        lines.append(f"【事件{it['idx']}】{it.get('title', '')}")
+        lines.append("文心回复：")
+        lines.extend(f"{p['name']}：{p['reason']}" for p in it.get("picks") or [])
+    return "\n".join(lines) + "\n\n"
+
+
+def enrich(events: list, board_records: list = None, date8: str = "",
+           out_dir: str = None, log=print) -> dict:
+    """对可能刺激个股涨停的新闻逐条请文心给回复；任何失败都转为「不可用」报告，由生成阶段回退原方法。"""
+    report = {
+        "date": date8, "enabled": bool(config.WENXIN_ENABLED), "status": "",
+        "error": "", "chatbaidu_dir": "", "events": [], "skipped": [],
+    }
+
+    def finish(status: str, error: str = "") -> dict:
+        report["status"] = status
+        report["error"] = error
+        if out_dir and date8 and status != "disabled":
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, f"{date8}_wenxin.json"), "w", encoding="utf-8") as f:
+                    json.dump(report, f, ensure_ascii=False, indent=2)
+            except Exception as e:  # noqa: BLE001
+                log(f"[WENXIN][WARN] 报告落盘失败: {e}")
+        return report
+
+    if not report["enabled"]:
+        log("[WENXIN] WENXIN_ENABLED=0，跳过文心预研，使用 panq 原有方法")
+        return finish("disabled", "WENXIN_ENABLED=0")
+
+    picked = select_events(events, board_records, skipped=report["skipped"])
+    if report["skipped"]:
+        brief = "；".join(f"{s['idx']}.{s['title'][:18]}（{s['reason']}）" for s in report["skipped"][:5])
+        log(f"[WENXIN] 不询问文心的事件 {len(report['skipped'])} 条：{brief}{'…' if len(report['skipped']) > 5 else ''}")
+    if not picked:
+        log("[WENXIN] 当日没有「可能刺激个股涨停」的新闻需要文心预研，使用 panq 原有方法")
+        return finish("no_events", "无可询问事件")
+
+    base = resolve_chatbaidu_dir()
+    if not base:
+        log("[WENXIN] 未找到 chatbaidu 项目（src/bridge.js），文心不可用 → 回退 panq 原有方法")
+        return finish("unavailable", "未找到 chatbaidu 项目")
+    report["chatbaidu_dir"] = base
+    node = shutil.which("node")
+    if not node:
+        log("[WENXIN] 未找到 node，文心不可用 → 回退 panq 原有方法")
+        return finish("unavailable", "未找到 node")
+
+    questions = []
+    for p in picked:
+        q = build_question(p["event"], board_records)
+        p["question"] = q
+        questions.append({"id": p["idx"], "question": q})
+        log(f"[WENXIN] 事件{p['idx']}「{p['title'][:36]}」→ 请文心给个股清单（{','.join(p['tags'])}）")
+    log(
+        f"[WENXIN] 调用文心：{len(questions)} 条问题，单条超时 {config.WENXIN_ANSWER_TIMEOUT_MS}ms，"
+        f"总超时 {config.WENXIN_TOTAL_TIMEOUT_SEC:.0f}s"
+    )
+
+    # 登录态：WENXIN_COOKIES_FILE（流水线注入 Cookie）优先；否则用本机持久化登录态目录
+    cookies_file = ""
+    if config.WENXIN_COOKIES_FILE:
+        if os.path.isfile(config.WENXIN_COOKIES_FILE):
+            cookies_file = os.path.abspath(config.WENXIN_COOKIES_FILE)
+        else:
+            log(f"[WENXIN][WARN] WENXIN_COOKIES_FILE 指向的登录态文件不存在：{config.WENXIN_COOKIES_FILE}，改用本机登录态目录")
+    report["auth"] = "cookies" if cookies_file else "profile"
+    log("[WENXIN] 登录态：" + ("Cookie 文件注入（流水线模式）" if cookies_file else "本机登录态目录"))
+
+    env = os.environ.copy()
+    env["HEADLESS"] = "1" if config.WENXIN_HEADLESS else "0"
+    env["ANSWER_TIMEOUT_MS"] = str(config.WENXIN_ANSWER_TIMEOUT_MS)
+    if config.WENXIN_PROFILE_DIR and not cookies_file:
+        env["BAIDU_PROFILE_DIR"] = config.WENXIN_PROFILE_DIR
+    payload = {
+        "questions": questions,
+        "answerTimeoutMs": config.WENXIN_ANSWER_TIMEOUT_MS,
+        "maxAttempts": 1,
+    }
+    if cookies_file:
+        payload["cookiesFile"] = cookies_file
+    resp, err = None, ""
+    try:
+        proc = subprocess.run(
+            [node, os.path.join(base, "src", "bridge.js")],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=config.WENXIN_TOTAL_TIMEOUT_SEC, cwd=base, env=env,
+        )
+        resp = _parse_stdout(proc.stdout)
+        if resp is None:
+            tail = (proc.stderr or "").strip().splitlines()[-3:]
+            err = f"bridge 输出无法解析（exit={proc.returncode}）：" + " | ".join(tail)
+    except subprocess.TimeoutExpired:
+        err = f"文心阶段超过总超时 {config.WENXIN_TOTAL_TIMEOUT_SEC:.0f}s"
+    except Exception as e:  # noqa: BLE001
+        err = f"调用 bridge 失败：{e}"
+
+    if resp is None:
+        report["events"] = [
+            {"idx": p["idx"], "title": p["title"], "tags": p["tags"], "question": p["question"],
+             "status": "failed", "answer": "", "picks": [], "error": err}
+            for p in picked
+        ]
+        log(f"[WENXIN] 文心不可用（{err}）→ 回退 panq 原有方法")
+        return finish("timeout" if "超时" in err else "error", err)
+
+    by_id = {r.get("id"): r for r in resp.get("results") or []}
+    bridge_err = resp.get("error") or resp.get("fatal") or "bridge 未返回该问题的结果"
+    for p in picked:
+        r = by_id.get(p["idx"])
+        if not r:
+            r = {"status": "failed", "error": bridge_err}
+        item = {
+            "idx": p["idx"], "title": p["title"], "tags": p["tags"], "question": p["question"],
+            "status": r.get("status") or "failed", "answer": "", "picks": [],
+            "error": r.get("error") or "", "via": r.get("via") or "",
+            "durationMs": r.get("durationMs") or 0, "rules": r.get("rules") or [],
+        }
+        if item["status"] == "ok":
+            item["answer"] = r.get("answer") or ""
+            item["picks"] = parse_picks(item["answer"])
+            if not item["picks"]:
+                item["status"] = "unparsed"
+                item["error"] = "回复中没有“股票名称：关注原因”格式的条目"
+        report["events"].append(item)
+
+    ok_items = [e for e in report["events"] if e["status"] == "ok" and e["picks"]]
+    for e in report["events"]:
+        if e["status"] == "ok":
+            log(f"[WENXIN] 事件{e['idx']} 文心给出 {len(e['picks'])} 只："
+                + "、".join(p["name"] for p in e["picks"]))
+        else:
+            log(f"[WENXIN][WARN] 事件{e['idx']} 未取得结果（{e['status']}：{e['error'][:80]}）")
+
+    if ok_items:
+        total = sum(len(e["picks"]) for e in ok_items)
+        log(f"[WENXIN] 文心预研可用：{len(ok_items)}/{len(report['events'])} 条事件，共 {total} 只个股，将优先供生成模型使用")
+        return finish("ok", "")
+    fatal = resp.get("fatal") or ""
+    error = resp.get("error") or "文心未返回可用个股清单"
+    log(f"[WENXIN] 文心不可用（{fatal or 'no_picks'}：{error[:100]}）→ 回退 panq 原有方法")
+    return finish("unavailable", error)

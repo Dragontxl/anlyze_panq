@@ -9,6 +9,7 @@ import chain
 import config
 import date_utils
 import importance
+import wenxin
 import yd_reason
 
 
@@ -1167,9 +1168,92 @@ def _event_blobs(lines: list, lo: int, hi: int) -> tuple:
     return "\n".join(theme_parts), "\n".join(body_parts)
 
 
+def _wenxin_items(report: dict, denied_names: set = None) -> list:
+    """把 wenxin.enrich() 的报告整理成「事件 → 文心个股清单」。
+
+    每项 {"idx", "title", "chunks", "picks": [{"name","reason"}]}；过滤 ST 与异动公告证伪的个股，单事件最多 8 只（与个股表上限一致）。
+    """
+    denied = denied_names or set()
+    items = []
+    for e in (report or {}).get("events") or []:
+        if e.get("status") != "ok":
+            continue
+        picks, seen = [], set()
+        for p in e.get("picks") or []:
+            raw_name = (p.get("name") or "").strip()
+            reason = re.sub(r"\s+", " ", p.get("reason") or "").strip()
+            key = _norm_stock_name(raw_name)
+            if not key or not reason or "ST" in key.upper() or key in seen:
+                continue
+            if raw_name in denied or key in denied:
+                continue
+            seen.add(key)
+            picks.append({"name": raw_name, "reason": reason})
+        if not picks:
+            continue
+        title = (e.get("title") or "").strip()
+        items.append({
+            "idx": e.get("idx"), "title": title, "chunks": _title_chunks(title),
+            "picks": picks[:8],
+        })
+    return items
+
+
+def _wenxin_for_blob(theme_blob: str, wenxin_items: list) -> list:
+    """按条目主题文本识别对应的文心预研事件，返回该事件的文心个股清单（无匹配返回空）。
+
+    命中条件：文心事件标题的某个 ≥3 字片段出现在条目主题里，或至少 2 个 2 字片段同时出现；多条命中取得分最高者。
+    """
+    if not wenxin_items or not theme_blob:
+        return []
+    tn = _norm_match_text(theme_blob)
+    best, best_score = None, 0
+    for it in wenxin_items:
+        strong = [c for c in it.get("chunks") or [] if len(_norm_match_text(c)) >= 3 and _norm_match_text(c) in tn]
+        weak = {_norm_match_text(c) for c in it.get("chunks") or [] if len(_norm_match_text(c)) == 2 and _norm_match_text(c) in tn}
+        if not strong and len(weak) < 2:
+            continue
+        score = sum(len(_norm_match_text(c)) for c in strong) * 10 + len(weak)
+        if score > best_score:
+            best, best_score = it, score
+    return list(best["picks"]) if best else []
+
+
+def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
+    """把文心个股清单并入候选匹配结果：文心优先（按给出顺序），其余候选保持原顺序，按上限截断。
+
+    返回 (合并后的候选, 文心个股 key 集合)。文心候选的 match 直接存关注原因，供「关注逻辑」列采用。
+    """
+    if not wx_picks:
+        return matches or [], set()
+    out, seen, wx_keys = [], set(), set()
+    for p in wx_picks:
+        key = _norm_stock_name(p["name"])
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        wx_keys.add(key)
+        out.append({
+            "stock_name": p["name"], "source": "文心", "score": 10 ** 6,
+            "match": p["reason"], "direction_key": "", "direction": "",
+            "direction_kind": "", "trade_date": "", "tier": 0,
+        })
+    for m in matches or []:
+        key = _norm_stock_name(m.get("stock_name"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(m)
+    return out[:limit], wx_keys
+
+
 def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
-                            limit: int = _RELATED_MATCH_LIMIT) -> tuple:
-    """在「二、」每条事件下追加「关联标的」一行（确定性生成，模型不得自行补充）。"""
+                            limit: int = _RELATED_MATCH_LIMIT,
+                            wenxin_items: list = None) -> tuple:
+    """在「二、」每条事件下追加「关联标的」一行（确定性生成，模型不得自行补充）。
+
+    有文心预研结果的事件：文心个股排在最前（最多 8 只），其余名额再由板块梯队/异动原因库候选补齐。
+    """
     lines = text.splitlines()
     sec_lo = next((i for i, l in enumerate(lines) if re.match(r"^[ \t]*二、", l)), None)
     if sec_lo is None:
@@ -1186,11 +1270,16 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
     spans = _policy_item_spans(lines)
     vocab = _build_subconcept_vocab(yd_rows, board_records)
     attached = 0
+    wenxin_used = 0
     for lo, hi in reversed(spans):
         theme_blob, body_blob = _event_blobs(lines, lo, hi)
         matches = _match_related_stocks(
             theme_blob, body_blob, yd_rows, board_records, limit=limit, vocab=vocab
         )
+        matches, wx_keys = _merge_wenxin_matches(
+            matches, _wenxin_for_blob(theme_blob, wenxin_items), limit
+        )
+        wenxin_used += len(wx_keys)
         if not matches:
             continue
         names = []
@@ -1207,8 +1296,9 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
         lines.insert(pos, line)
         attached += 1
     if attached:
+        extra = f"，其中文心预研个股 {wenxin_used} 只优先置顶" if wenxin_used else ""
         print(
-            f"[GEN] 关联标的：已为 {attached} 条事件补充（来源：板块梯队/异动原因库，子概念方向优先）",
+            f"[GEN] 关联标的：已为 {attached} 条事件补充（来源：板块梯队/异动原因库，子概念方向优先{extra}）",
             flush=True,
         )
     return "\n".join(lines), attached
@@ -1416,13 +1506,15 @@ def _direction_display_logic(m: dict) -> str:
 
 
 def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
-                                  pool: list = None, vocab: dict = None) -> tuple:
+                                  pool: list = None, vocab: dict = None,
+                                  wenxin_items: list = None) -> tuple:
     """生成后表格与「关联标的」融合：用同一候选列表重建事件个股表。
 
     - 仅处理利好/中性事件的「关注逻辑」表；利空/偏空事件由 _check_direction_consistency 处理；
-    - 候选与「关联标的」共用 `_match_related_stocks` 的同一次匹配逻辑与同一上限（8 只），
-      表格顺序与关联标的一致，彻底移除模型跨事件/跨概念混入的个股行；
-    - 近期表现：板块梯队有近期记录 → X天X板（M/D）；强关联池 → 强关联；其余 → 异动关联；
+    - 候选与「关联标的」共用 `_match_related_stocks` 的同一次匹配逻辑与同一上限（8 只）；
+      有文心预研结果的事件，文心个股排在最前（与关联标的同序），其余名额由同源候选补齐，
+      彻底移除模型跨事件/跨概念混入的个股行；
+    - 近期表现：板块梯队有近期记录 → X天X板（M/D）；强关联池 → 强关联；文心预研个股 → 文心关注；其余 → 异动关联；
     - 关联标的无候选时保留原表不动；已有行若关注逻辑已含命中方向/概念则沿用。
     返回 (text, 发生改动的事件数)。
     """
@@ -1457,6 +1549,9 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
             theme_blob, body_blob, yd_rows, board_records,
             limit=_ALIGN_TABLE_MAX_ROWS, vocab=vocab,
         )
+        matches, wx_keys = _merge_wenxin_matches(
+            matches, _wenxin_for_blob(theme_blob, wenxin_items), _ALIGN_TABLE_MAX_ROWS
+        )
         if not matches:
             continue
 
@@ -1490,6 +1585,8 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
                 perf = _fmt_recent_perf(rec)
             elif key in strong_names:
                 perf = "强关联"
+            elif key in wx_keys:
+                perf = "文心关注"
             else:
                 perf = "异动关联"
             logic = _direction_display_logic(it)
@@ -2080,7 +2177,8 @@ def _sanitize_advice_words(text: str) -> tuple:
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
         events_limit_down: list = None, prev_trade_date: str = None,
-        market_text: str = "", fetch_result: dict = None) -> str:
+        market_text: str = "", fetch_result: dict = None,
+        wenxin_report: dict = None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     template = _read_template()
     news_text = _build_news_text(events)
@@ -2116,6 +2214,21 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         _norm_stock_name(d.get("stock_name")) for d in abnormal_denials
         if d.get("stock_name")
     }
+
+    # 百度文心预研结果（可能刺激个股涨停的新闻先由文心给出个股清单；不可用时为空，自动沿用原有方法）
+    wenxin_items = _wenxin_items(wenxin_report, denied_names)
+    wenxin_block = wenxin.prompt_block(wenxin_items)
+    if wenxin_items:
+        print(
+            f"[GEN] 文心预研：{len(wenxin_items)} 条事件、"
+            f"{sum(len(it['picks']) for it in wenxin_items)} 只个股注入提示词并优先置顶（"
+            + "；".join(f"{it['idx']}.{it['title'][:14]}" for it in wenxin_items[:5])
+            + "）",
+            flush=True,
+        )
+    else:
+        print("[GEN] 文心预研：无可用结果，按 panq 原有方法选取个股", flush=True)
+
     if denied_names:
         yd_effective = [
             r for r in (yd_rows or [])
@@ -2216,7 +2329,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 影响指数：重大利好 / 一般利好 / 中性 / 一般利空 / 重大利空。
 - 影响指数校准：涉及全球 AI/半导体龙头、主要指数级别波动的重大变化，不得因 A 股无直接标的而降级为「中性」；若板块梯队/个股关联池中存在算力、PCB、液冷、光模块、服务器等产业链映射，按「重大利好/重大利空」评估。
 - 事件性质决定方向（硬约束，不得用主观理由改判）：人事变动（辞职/辞任/免职/被查/失联）、立案调查、处罚、诉讼、账户冻结、减持、业绩下滑/亏损/终止、事故/召回、退市 → 影响指数只能取「一般利空」「重大利空」或「中性」；此类事件严禁标注「利好」，也不得用「属正常治理安排」「影响有限」「不改基本面」等理由改判。
-- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」与「产业链映射候选」给出板块中容易大涨（尤其涨停）的个股；若两者都无相关个股，则不列个股（严禁自行补充或联网检索）。事件存在明确子概念方向时，优先选板块梯队中 direction_match=true 且方向一致的个股，不得只按连板高度罗列同大概念下方向不符的个股。对特定板块利空时，按下方「负面事件的三方映射」处理。
+- 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」、「产业链映射候选」与「文心预研结果」（如有）给出板块中容易大涨（尤其涨停）的个股；若均无相关个股，则不列个股（严禁自行补充或联网检索）。事件存在明确子概念方向时，优先选板块梯队中 direction_match=true 且方向一致的个股，不得只按连板高度罗列同大概念下方向不符的个股。对特定板块利空时，按下方「负面事件的三方映射」处理。
 - 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
 - 美股强制写入：若当日新闻出现美股三大指数、费城半导体指数或龙头科技股的涨跌幅，必须写入「国际市场与商品」的美股条目；该类数据与该事件在「重大产业与政策」中是否已提及无关。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
@@ -2260,7 +2373,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 仅当方向一致候选不足时，才可用同大概念的其他涨停股兜底，且关注逻辑不得虚构事件未涉及的方向。
 - 表格中的个股必须与本条「关联标的」完全同源同序（同一候选列表，最多 8 只），关注逻辑与事件方向一致；严禁从其他事件或板块引入个股（如本条讲智能制造，却列 AI安全、电池碳酸锂或其他主题的强关联股）。若本条新闻同时涉及多个主题分支（如光伏、锂电池、智能制造），关联标的与表格须覆盖各分支，不得只列单一分支。程序在生成后会以关联标的同一候选列表重建/校正表格。
 
-{chain_rule}# 公告四分类规则（第三段「公司与个股」）
+{chain_rule}{wenxin_block}# 公告四分类规则（第三段「公司与个股」）
 - 「公告数据」已由程序分为【日常公告】【停复牌】【地雷阵】【异动公告】四类并滤除法律意见书/会议通知/制度文件等噪音；第三段必须严格按这四类输出，顺序固定：
   「三、公司与个股」→「【日常公告】」→「【停复牌】」→「【地雷阵】」→「【异动公告】」。
 - 每个分类下的每条公告独占一行，格式固定为「公司名称：事件」，不要用表格；某分类无内容时在该分类标题下写「无」。
@@ -2383,11 +2496,16 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     # 异动公告联动校验：被异动公告证伪的题材关联标的降级为风险提示
     text, downgraded = _apply_abnormal_downgrade(text, abnormal_denials)
 
-    # 二段每条事件下补「关联标的」一行（确定性取自异动原因库/板块梯队，排除被证伪标的）
-    text, attached = _attach_related_symbols(text, yd_effective, board_effective)
+    # 二段每条事件下补「关联标的」一行（确定性取自文心预研/异动原因库/板块梯队，排除被证伪标的）
+    text, attached = _attach_related_symbols(
+        text, yd_effective, board_effective, wenxin_items=wenxin_items
+    )
 
-    # 表格方向兜底：事件有子概念方向匹配时，删除同大概念但方向不符的行并补入同方向候选
-    text, aligned = _align_tables_with_directions(text, yd_effective, board_effective, pool)
+    # 表格方向兜底：事件有子概念方向匹配时，删除同大概念但方向不符的行并补入同方向候选；
+    # 有文心预研结果的事件，文心个股优先置顶，其余名额由同源候选补齐
+    text, aligned = _align_tables_with_directions(
+        text, yd_effective, board_effective, pool, wenxin_items=wenxin_items
+    )
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)

@@ -85,8 +85,33 @@ SHPAN_CHARS = int(_env("SHPAN_CHARS", "3000"))
 # ---------- 企业微信 webhook ----------
 WECOM_WEBHOOK_URL = _env("WECOM_WEBHOOK_URL")
 
+# ---------- 百度文心预研（默认先问文心；不可用时自动回退 panq 原有方法） ----------
+# 文心网页版由 chatbaidu 项目（Playwright + 本机持久化登录态）驱动，src/wenxin.py 通过 node src/bridge.js 以 JSON 交互。
+# 总开关：0/false/no/off 关闭（直接使用 panq 原有方法）
+WENXIN_ENABLED = _env("WENXIN_ENABLED", "1").lower() not in ("0", "false", "no", "off")
+# chatbaidu 项目目录：留空时自动查找 仓库同级/上级目录 下的 chatbaidu（含 src/bridge.js）
+CHATBAIDU_DIR = _env("CHATBAIDU_DIR")
+# 单日最多让文心预研几条新闻（按重要性从高到低取；每条约 20-60 秒）
+WENXIN_MAX_EVENTS = int(_env("WENXIN_MAX_EVENTS", "5"))
+# 发给文心的格式约束：最多 N 条、全文（含标点）不超过 M 字
+WENXIN_MAX_ITEMS = int(_env("WENXIN_MAX_ITEMS", "10"))
+WENXIN_MAX_CHARS = int(_env("WENXIN_MAX_CHARS", "300"))
+# 单条问题等待回答的超时（毫秒）与整个文心阶段的墙钟超时（秒）
+WENXIN_ANSWER_TIMEOUT_MS = int(_env("WENXIN_ANSWER_TIMEOUT_MS", "120000"))
+WENXIN_TOTAL_TIMEOUT_SEC = float(_env("WENXIN_TOTAL_TIMEOUT_SEC", "420"))
+# 浏览器是否无窗口运行（默认 1 无头；设 0 显示窗口，便于人工处理验证码）
+WENXIN_HEADLESS = _env("WENXIN_HEADLESS", "1").lower() not in ("0", "false", "no", "off")
+# 百度登录态目录（留空使用 chatbaidu 默认的 data/baidu-profile；含登录 Cookie，禁止提交到仓库）
+WENXIN_PROFILE_DIR = _env("WENXIN_PROFILE_DIR")
+# 百度登录态 Cookie JSON 文件（流水线用：工作流把 Secret WENXIN_COOKIES_JSON 写到临时文件后指向它；
+# 设置后不使用本机登录态目录，而是全新浏览器上下文 + 注入 Cookie。留空则用本机登录态目录）
+WENXIN_COOKIES_FILE = _env("WENXIN_COOKIES_FILE")
+
 # 调试开关：跳过「东方财富早餐存在性」校验，强制跑全流程（仅用于手动验证）
 FORCE_RUN = _env("FORCE_RUN", "false").lower() in ("1", "true", "yes")
+
+# 本地试跑开关：1 时不上传任何产物到 R2、不发告警/通知（读取 R2 数据仍正常），产物只落本地
+PANQ_NO_UPLOAD = _env("PANQ_NO_UPLOAD", "0").lower() in ("1", "true", "yes", "on")
 
 # 本地模板路径（相对于仓库根）
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")

@@ -14,6 +14,7 @@ import boards
 import market
 import poster
 import generate
+import wenxin
 import yd_reason
 import r2_client
 import alert
@@ -22,6 +23,9 @@ import wecom
 
 def _wecom_success(cn_date_val: str, news_count: int, poster_count: int, r2_panq_key: str, r2_poster_key: str) -> None:
     """成功推送：运行摘要 + R2 预签名链接。"""
+    if config.PANQ_NO_UPLOAD:
+        print("[MAIN] PANQ_NO_UPLOAD=1：产物未上传 R2，跳过企业微信成功通知。", flush=True)
+        return
     lines = [
         f"✅ 盘前纪要已生成 · {cn_date_val}",
         f"新闻事件: {news_count} 条",
@@ -79,7 +83,10 @@ def _write_trading_day_marker(date8_val: str, cn_date_val: str) -> bool:
             "source": "panq",
             "ts": int(time.time()),
         }, key)
-        print(f"[MAIN] 交易日标记已写: {config.TRADING_DAY_CDN_BASE}/{key}", flush=True)
+        if config.PANQ_NO_UPLOAD:
+            print(f"[MAIN] 交易日标记：PANQ_NO_UPLOAD=1，未写入 R2（{key}）", flush=True)
+        else:
+            print(f"[MAIN] 交易日标记已写: {config.TRADING_DAY_CDN_BASE}/{key}", flush=True)
         return True
     except Exception as e:  # noqa: BLE001
         print(f"[MAIN] 交易日标记写入失败（不阻断流程）: {e}", flush=True)
@@ -161,6 +168,21 @@ def main():
     records = boards.run(date8_val, boards_dir)
     _stage("板块梯队", t0)
 
+    # ③.2 百度文心预研：对可能刺激个股涨停的新闻，先让文心给出「股票名称：关注原因」清单，
+    # 作为生成纪要的首选个股素材；文心不可用（未登录/失效/超时/风控/未安装）时为空，生成阶段自动沿用原有方法。
+    t0 = _stage("文心预研")
+    wenxin_dir = os.path.join(base, "pqian", "wenxin")
+    wenxin_report = wenxin.enrich(events, records, date8_val, wenxin_dir)
+    wenxin_file = os.path.join(wenxin_dir, f"{date8_val}_wenxin.json")
+    if os.path.isfile(wenxin_file):
+        try:
+            r2_client.upload_file(
+                wenxin_file, f"{config.PQIAN_PREFIX}wenxin/{date8_val}_wenxin.json"
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[MAIN][WARN] 文心预研报告上传失败（不阻断流程）: {e}", flush=True)
+    _stage("文心预研", t0)
+
     # ③.5 公告爬取（独立存储，不进纪要）
     t0 = _stage("公告爬取")
     poster_data = poster.run(date8_val, cn_date_val, poster_dir)
@@ -179,7 +201,7 @@ def main():
         events, records, date8_val, out_dir,
         yd_rows=yd_rows, poster_data=poster_data, events_limit_down=events_ld,
         prev_trade_date=prev_day, market_text=market_data["text"],
-        fetch_result=fetch_result,
+        fetch_result=fetch_result, wenxin_report=wenxin_report,
     )
     r2_client.upload_file(out_path, f"{config.PQIAN_PREFIX}{date8_val}_analyz_panq.txt")
     _stage("生成纪要", t0)
@@ -198,6 +220,9 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
-        alert.send_fatal_alert(str(e), date_utils.date8())
-        _wecom_failure(date_utils.cn_date(), str(e))
+        if config.PANQ_NO_UPLOAD:
+            print("[MAIN] PANQ_NO_UPLOAD=1：跳过邮件告警与企业微信失败通知。", flush=True)
+        else:
+            alert.send_fatal_alert(str(e), date_utils.date8())
+            _wecom_failure(date_utils.cn_date(), str(e))
         sys.exit(1)

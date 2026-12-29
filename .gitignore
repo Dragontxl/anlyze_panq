@@ -10,3 +10,8 @@ __pycache__/
 scripts/secrets.local.json
 secrets.local.json
 /README.md
+
+# 仓库内 chatbaidu 运行时副本（只提交 JS/JSON 运行时，不提交依赖与登录态）
+tools/chatbaidu/node_modules/
+tools/chatbaidu/data/
+tools/chatbaidu/output/

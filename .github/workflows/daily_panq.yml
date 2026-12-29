@@ -55,5 +55,33 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # ---------- 百度文心预研：Node + Playwright 浏览器 + 登录态 Cookie ----------
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install 文心桥接运行时（tools/chatbaidu）
+        run: |
+          cd tools/chatbaidu
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      # 登录态来自仓库 Secret WENXIN_COOKIES_JSON（本地 python scripts/wenxin_login.py 导出并写入）；
+      # 写入 runner 临时文件后通过 WENXIN_COOKIES_FILE 交给 src/wenxin.py，由 bridge.js 注入浏览器。
+      # 未配置 Secret 时不写文件，文心阶段自动回退 panq 原有方法，不影响流水线。
+      - name: 写入文心登录态
+        env:
+          WENXIN_COOKIES_JSON: ${{ secrets.WENXIN_COOKIES_JSON }}
+        run: |
+          if [ -n "$WENXIN_COOKIES_JSON" ]; then
+            printf '%s' "$WENXIN_COOKIES_JSON" > "$RUNNER_TEMP/wenxin_cookies.json"
+            chmod 600 "$RUNNER_TEMP/wenxin_cookies.json"
+            echo "WENXIN_COOKIES_FILE=$RUNNER_TEMP/wenxin_cookies.json" >> "$GITHUB_ENV"
+            echo "已写入文心登录态（$(wc -c < "$RUNNER_TEMP/wenxin_cookies.json") 字节）"
+          else
+            echo "::warning::未配置 Secret WENXIN_COOKIES_JSON，文心预研将自动回退 panq 原有方法"
+          fi
+
       - name: Run 盘前纪要生成
         run: python -u src/main.py

@@ -16,8 +16,18 @@ def get_client():
     )
 
 
+def _skip_upload(key: str) -> bool:
+    """PANQ_NO_UPLOAD=1（本地试跑）时跳过上传，只打印将上传的 key。"""
+    if config.PANQ_NO_UPLOAD:
+        print(f"[R2][NO_UPLOAD] 跳过上传: {key}")
+        return True
+    return False
+
+
 def upload_file(local_path: str, key: str) -> None:
     """上传本地文件到 R2 指定 key。"""
+    if _skip_upload(key):
+        return
     client = get_client()
     client.upload_file(local_path, config.R2_BUCKET_NAME, key)
     print(f"[R2] 上传成功: {key}")
@@ -27,6 +37,8 @@ def upload_json(obj: dict, key: str) -> None:
     """上传 JSON 对象到 R2 指定 key（UTF-8 JSON，带 JSON Content-Type）。"""
     import json
 
+    if _skip_upload(key):
+        return
     body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     client = get_client()
     client.put_object(

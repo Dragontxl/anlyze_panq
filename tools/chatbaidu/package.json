@@ -1,0 +1,15 @@
+{
+  "name": "chatbaidu",
+  "version": "1.0.0",
+  "private": true,
+  "description": "用 Playwright 驱动文心一言网页版(yiyan.baidu.com)，批量提问并保存回答",
+  "scripts": {
+    "login": "node src/login.js",
+    "export-cookies": "node src/export-cookies.js",
+    "ask": "node src/ask.js",
+    "doctor": "node src/doctor.js"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  }
+}
