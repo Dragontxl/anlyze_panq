@@ -300,6 +300,11 @@ def _norm_stock_name(name: str) -> str:
     return re.sub(r"[\s\u3000]+", "", (name or "").replace("Ａ", "A").replace("＊", "*"))
 
 
+def _is_st_stock(name: str) -> bool:
+    """ST / *ST / SST 等风险警示股：不进入个股表（板块梯队、异动原因库、文心候选一律剔除）。"""
+    return "ST" in _norm_stock_name(name).upper()
+
+
 _COMPANY_CAT_RE = re.compile(
     r"^(?:[-*#\s]*)(?:[一二三四五六七八九十]+[、.．]\s*|\d+[、.．]\s*)?"
     r"[【\[（(]?\s*(日常公告|停复牌|地雷阵|异动公告)\s*[】\]）)]?\s*[:：]?$"
@@ -933,7 +938,7 @@ def _match_related_stocks(theme_blob: str, body_blob: str, yd_rows: list, board_
 
     def _upd(name, source, score, match, date="", tier=0,
              dir_key="", dir_term="", dir_kind=""):
-        if not name:
+        if not name or _is_st_stock(name):
             return
         key = _norm_stock_name(name)
         cur = best.get(key)
@@ -1270,7 +1275,7 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
             raw_name = (p.get("name") or "").strip()
             reason = re.sub(r"\s+", " ", p.get("reason") or "").strip()
             key = _norm_stock_name(raw_name)
-            if not key or not reason or "ST" in key.upper() or key in seen:
+            if not key or not reason or _is_st_stock(raw_name) or key in seen:
                 continue
             if raw_name in denied or key in denied:
                 continue
@@ -1341,7 +1346,7 @@ def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
     out, seen, wx_keys = [], set(), set()
     for p in wx_picks:
         key = _norm_stock_name(p["name"])
-        if not key or key in seen:
+        if not key or key in seen or _is_st_stock(p["name"]):
             continue
         seen.add(key)
         wx_keys.add(key)
@@ -1352,7 +1357,7 @@ def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
         })
     for m in matches:
         key = _norm_stock_name(m.get("stock_name"))
-        if not key or key in seen:
+        if not key or key in seen or _is_st_stock(m.get("stock_name")):
             continue
         seen.add(key)
         out.append(m)
@@ -1828,6 +1833,35 @@ def _drop_market_wide_tables(text: str) -> tuple:
     return re.sub(r"\n{3,}", "\n\n", out), dropped
 
 
+def _drop_st_rows(text: str) -> tuple:
+    """兜底清理：任何个股表中首列为 ST / *ST 等风险警示股的行一律删除。
+
+    候选池（板块梯队/异动原因库/文心）已在匹配阶段剔除 ST，这里再对模型直接写出或
+    其他路径残留的 ST 行兜底；表内若删到只剩表头，连表头一并删除。
+    返回 (新文本, 删除的 ST 行数)。
+    """
+    lines = text.splitlines()
+    drop, dropped, i, n = set(), 0, 0, len(lines)
+    while i < n:
+        if "\t" in lines[i] and lines[i].strip() and not lines[i].strip().startswith("|"):
+            j = i + 1
+            while j < n and "\t" in lines[j] and lines[j].strip():
+                j += 1
+            st_rows = [k for k in range(i + 1, j) if _is_st_stock(lines[k].split("\t")[0])]
+            if st_rows:
+                drop.update(st_rows)
+                dropped += len(st_rows)
+                if (j - i - 1) - len(st_rows) <= 0:
+                    drop.add(i)  # 只剩表头
+            i = j
+            continue
+        i += 1
+    if not dropped:
+        return text, 0
+    out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    return re.sub(r"\n{3,}", "\n\n", out), dropped
+
+
 def _tidy_logic_columns(text: str) -> tuple:
     """把个股表「关注逻辑/风险敞口/替代逻辑」列整理成一句完整短句（去半句、过长裁到分句边界）。"""
     lines = text.splitlines()
@@ -1992,7 +2026,7 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
         for it in matches:
             name = (it.get("stock_name") or "").strip()
             key = _norm_stock_name(name)
-            if not name or not key or key in seen:
+            if not name or not key or key in seen or _is_st_stock(name):
                 continue
             rec = recent_board.get(key)
             if rec is not None:
@@ -3145,6 +3179,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text, dropped_tables = _drop_market_wide_tables(text)
     if dropped_tables:
         print(f"[GEN] 已删除大盘整体/无个股占位表 {dropped_tables} 张", flush=True)
+
+    # 兜底：个股表内 ST / *ST 风险警示股行一律删除
+    text, st_rows = _drop_st_rows(text)
+    if st_rows:
+        print(f"[GEN] 已剔除 ST 股表格行 {st_rows} 行", flush=True)
 
     # 清空「近期表现」列里的「文心关注」（无梯队记录留空）
     text, _ = _clear_wenxin_perf(text)
