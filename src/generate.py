@@ -2594,6 +2594,14 @@ def _inject_missing_events(text: str, events: list, gaps: list,
     return head + sec + tail, len(blocks)
 
 
+def _collapse_spaces_outside_tables(text: str) -> str:
+    """把连续空格/制表符压成一个空格，但保留 TSV 表格行原样（表格行用 \t 分列，空单元格不能压掉）。"""
+    return "\n".join(
+        l if "\t" in l else re.sub(r"[ \t]{2,}", " ", l)
+        for l in text.split("\n")
+    )
+
+
 def _sanitize_advice_words(text: str) -> tuple:
     """统一「策略见解」标题并清除「建议/推荐」等投资建议字样，返回 (文本, 替换次数)。"""
     origin = text
@@ -2608,7 +2616,9 @@ def _sanitize_advice_words(text: str) -> tuple:
     text = text.replace("推荐", "")
     text = re.sub(r"[，,]\s*[。；]", "。", text)
     text = re.sub(r"[，,]{2,}", "，", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    # 注意：不能对含制表符的 TSV 表格行做空白收敛——「股票名\t\t逻辑」（近期表现为空）
+    # 的两个连续制表符会被压成一个空格，整行变成缺列的畸形行
+    text = _collapse_spaces_outside_tables(text)
     changed = len(re.findall(r"建议|推荐|核心策略", origin))
     if changed:
         print(f"[GEN][WARN] 清除投资建议类措辞 {changed} 处（建议/推荐/核心策略）")
@@ -2675,7 +2685,7 @@ def _sanitize_source_mentions(text: str) -> tuple:
     if not fixed:
         return text, 0
     out = _SOURCE_MENTION_RE.sub("", text)
-    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = _collapse_spaces_outside_tables(out)
     out = re.sub(r"(?m)^[ \t]*[：:，,、]\s*", "", out)
     return out, fixed
 
