@@ -97,9 +97,12 @@ WENXIN_MAX_EVENTS = int(_env("WENXIN_MAX_EVENTS", "10"))
 # 发给文心的格式约束：最多 N 条、全文（含标点）不超过 M 字
 WENXIN_MAX_ITEMS = int(_env("WENXIN_MAX_ITEMS", "10"))
 WENXIN_MAX_CHARS = int(_env("WENXIN_MAX_CHARS", "300"))
-# 单条问题等待回答的超时（毫秒）与整个文心阶段的墙钟超时（秒）
+# 单条问题等待回答的超时（毫秒）与整个文心阶段的墙钟超时（秒）。
+# 总超时须大于「最坏情况」：10 条 × 单条超时 + 启动余量；否则 bridge 子进程被总超时杀掉时
+# 已取得的有效回答也会一起丢失并整阶段回退 panq 原有方法。工作流任务超时 30 分钟，
+# 900s 加上其余阶段（约 6~7 分钟）仍在 30 分钟内。
 WENXIN_ANSWER_TIMEOUT_MS = int(_env("WENXIN_ANSWER_TIMEOUT_MS", "120000"))
-WENXIN_TOTAL_TIMEOUT_SEC = float(_env("WENXIN_TOTAL_TIMEOUT_SEC", "420"))
+WENXIN_TOTAL_TIMEOUT_SEC = float(_env("WENXIN_TOTAL_TIMEOUT_SEC", "900"))
 # 浏览器是否无窗口运行（默认 1 无头；设 0 显示窗口，便于人工处理验证码）
 WENXIN_HEADLESS = _env("WENXIN_HEADLESS", "1").lower() not in ("0", "false", "no", "off")
 # 百度登录态目录（留空使用 chatbaidu 默认的 data/baidu-profile；含登录 Cookie，禁止提交到仓库）
