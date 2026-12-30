@@ -2030,10 +2030,13 @@ def _apply_wenxin_stock_verdict(text: str, yd_rows: list, board_records: list,
         hit = assign.get(lo)
         if not hit or hit.get("verdict") != "stocks" or not hit.get("picks"):
             continue
-        if any(
+        has_table = any(
             "\t" in lines[ts] and lines[ts].strip().startswith("股票名称")
             for ts, _te in _tables_in(lines, lo, hi)
-        ):
+        )
+        # 已有个股表且不是「大盘整体」写法：交给 _align_tables_with_directions 用同一候选重建；
+        # 写成「大盘整体」的条目即使模型给了表，后续也会被整表删除，这里要改影响范围并保留/重建表
+        if has_table and "大盘整体" not in "\n".join(lines[lo:hi]):
             continue
         theme_blob, body_blob = _event_blobs(lines, lo, hi)
         matches = _match_related_stocks(
@@ -2079,8 +2082,9 @@ def _apply_wenxin_stock_verdict(text: str, yd_rows: list, board_records: list,
             lines[scope_idx] = re.sub(
                 r"(影响范围[：:]\s*\**\s*)[^|*\n]+", r"\1特定板块", lines[scope_idx]
             )
-        block = ["股票名称\t近期表现\t关注逻辑"] + [f"{n}\t{p}\t{l}" for n, p, l in rows] + [""]
-        lines[scope_idx + 1:scope_idx + 1] = block
+        if not has_table:
+            block = ["股票名称\t近期表现\t关注逻辑"] + [f"{n}\t{p}\t{l}" for n, p, l in rows] + [""]
+            lines[scope_idx + 1:scope_idx + 1] = block
         fixed += 1
         titles.append(re.sub(r"^\d+[.、]\s*", "", lines[lo].strip())[:28])
     if not fixed:
