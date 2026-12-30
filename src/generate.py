@@ -1423,7 +1423,10 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
 
 def _ensure_asia_section(text: str, market_text: str) -> str:
     """第四段缺少日韩行情时，用真实行情数据自动补一条。"""
-    if not market_text or ("日经" in text and ("韩国" in text or "KOSPI" in text)):
+    if not market_text:
+        return text
+    sec4 = _section(text, "四、", "五、") or ""
+    if "日经" in sec4 and ("韩国" in sec4 or "KOSPI" in sec4):
         return text
     lines = market_text.splitlines()
     try:
@@ -1723,6 +1726,53 @@ def _drop_market_recap_items(text: str) -> tuple:
                 new_lines[i] = f"{n}{m.group(2)}{m.group(3)}"
     out = re.sub(r"\n{3,}", "\n\n", "\n".join(new_lines))
     return out, len(titles), titles
+
+
+def _strip_overseas_market_paras(text: str) -> tuple:
+    """「一、大势与宏观」只保留 A 股大势：删除其中误写的隔夜美股、亚太（日韩）、欧股等
+    海外整体行情段落（「四、国际市场与商品」已统一承载，避免同一数据两处重复）。
+
+    「宏观判断」「思路」「资金面」段落一律保留（其中可一句带过海外变动作为逻辑依据）。
+    段落判定：首行冒号/句号后的内容命中 importance.is_market_recap_event，或段内同时含
+    海外指数词与涨跌词且不含 A 股/资金面等关键词。返回 (新文本, 删除段数, 删除段首句列表)。
+    """
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("一、")), None)
+    if lo is None:
+        return text, 0, []
+    hi = next((i for i in range(lo + 1, len(lines)) if lines[i].strip().startswith("二、")), len(lines))
+    keep_keys = ("资金面", "宏观判断", "思路", "上证", "深证", "创业板", "两市成交", "成交额", "两融", "融资余额", "北向")
+    drop, dropped = set(), []
+    i = lo + 1
+    while i < hi:
+        if not lines[i].strip():
+            i += 1
+            continue
+        j = i
+        while j < hi and lines[j].strip():
+            j += 1
+        para = " ".join(lines[i:j]).strip()
+        probe = re.split(r"[：:]", para, 1)[1][:180] if re.match(r"^[^，。；]{1,14}[：:]", para) else para[:180]
+        overseas = (
+            not any(k in para for k in keep_keys)
+            and (
+                importance.is_market_recap_event(probe)
+                or (
+                    any(k in para[:60] for k in importance.RECAP_INDEX_TERMS + ("隔夜美股", "亚太市场", "海外市场"))
+                    and any(k in para for k in importance.RECAP_MOVE_TERMS)
+                    and not any(k in para for k in ("A股", "沪深", "沪指", "涨停", "跌停"))
+                )
+            )
+        )
+        if overseas:
+            drop.update(range(i, j))
+            dropped.append(para[:36])
+        i = j
+    if not drop:
+        return text, 0, []
+    out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out, len(dropped), dropped
 
 
 _MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
@@ -2973,7 +3023,9 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 「板块梯队数据」的 trade_date 同样受限：只使用最近 {config.BOARDS_RECENT_DAYS} 个交易日内的记录。
 
 # 上一交易日与亚太市场数据（真实行情）
+- 「大势与宏观」只写 A 股：上一交易日 A 股指数收盘/成交/情绪、资金面（逆回购、汇率、两融等）、宏观判断与思路。
 - 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
+- 隔夜美股、欧股、日韩/亚太指数等海外整体行情只在「四、国际市场与商品」成条，严禁在「一、大势与宏观」再写一段（不得出现「隔夜美股三大指数…」「亚太市场今日开盘：日经225…」这类段落）；「宏观判断」「思路」可一句带过海外变动作为逻辑依据（如「隔夜费城半导体跌1.94%，存储链承压」），但不得复述海外指数点位与涨跌幅汇总。
 - 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
 - 「国际市场与商品」必须写入隔夜美股三大指数（道指/纳指/标普500）收盘涨跌幅，数据取自下方「上一交易日市场数据」的「隔夜美股」区块，即使去重新闻未出现也不得省略；无该数据时才可省略。
 - 第四段严禁写「海外主要股指暂无显著异动」「相关品种价格保持平稳」这类无数据支撑的断言：没有对应品种数据就只写有数据的品种，全无数据则整段省略。
@@ -3167,6 +3219,17 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text, dropped = _normalize_company_section(text, poster_data, selected_announcements)
     if dropped:
         print(f"[GEN][WARN] 已移除 {dropped} 行无公告依据或格式无效的公司行")
+
+    # 「一、大势与宏观」只保留 A 股大势：删除其中误写的隔夜美股/亚太/欧股行情段落
+    # （海外整体行情只在「四、国际市场与商品」成条，避免重复）
+    text, overseas_paras, overseas_heads = _strip_overseas_market_paras(text)
+    if overseas_paras:
+        print(
+            f"[GEN] 已从「一、大势与宏观」删除海外行情段落 {overseas_paras} 段（海外行情只在「四、国际市场与商品」体现："
+            + "；".join(h[:20] for h in overseas_heads[:3])
+            + "）",
+            flush=True,
+        )
 
     # 第四段日韩行情兜底
     text = _ensure_asia_section(text, market_text)
