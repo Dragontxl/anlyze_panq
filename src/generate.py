@@ -1685,6 +1685,46 @@ def _demote_low_value_events(text: str) -> tuple:
     return out, len(move), [m[2] for m in move]
 
 
+def _drop_market_recap_items(text: str) -> tuple:
+    """删除模型误写进「二、」的海外整体行情回顾条目（美股/欧股/日韩/港股指数涨跌汇总）。
+
+    这类整体情况统一在「四、国际市场与商品」体现，不应在「二、重大产业与政策」重复成条；
+    判定取条目「——」后的事实标题（无分隔符则取整行标题）交给 importance.is_market_recap_event。
+    删除整条（含影响指数行、个股表）并重排「二、」编号。返回 (新文本, 删除条数, 删除标题列表)。
+    """
+    lines = text.splitlines()
+    spans = _policy_item_spans(lines)
+    if not spans:
+        return text, 0, []
+    drop, titles = set(), []
+    for lo, hi in spans:
+        m = re.match(r"^\d+[.、]\s*(.+)$", lines[lo].strip())
+        if not m:
+            continue
+        body = m.group(1).strip()
+        title = body.split("——", 1)[1].strip() if "——" in body else body
+        if importance.is_market_recap_event(title):
+            drop.update(range(lo, hi))
+            titles.append(title)
+    if not drop:
+        return text, 0, []
+    new_lines = [l for i, l in enumerate(lines) if i not in drop]
+    sec_lo = next((i for i, l in enumerate(new_lines) if l.strip().startswith("二、")), None)
+    sec_hi = next(
+        (i for i, l in enumerate(new_lines) if i > (sec_lo or 0) and re.match(r"^[三四五六七]、", l.strip())),
+        len(new_lines),
+    )
+    n = 0
+    if sec_lo is not None:
+        for i in range(sec_lo + 1, sec_hi):
+            m = re.match(r"^(\d+)([.、])(.*)$", new_lines[i])
+            if m and m.group(1).strip():
+                n += 1
+                new_lines[i] = f"{n}{m.group(2)}{m.group(3)}"
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(new_lines))
+    return out, len(titles), titles
+
+
 _MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 
 
@@ -2952,6 +2992,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 以下单一个股事件（非行业龙头）不得在「二、」单独成条，一律写到「三、公司与个股」对应栏目（日常公告 / 停复牌 / 地雷阵），且已在「三、」出现过的同一公司不要重复：实控人/董监高/股东层面的立案、留置、被查、减持、质押、解禁、回购、增减持、控制权变更；公司自身的火灾/事故/召回、业绩预告/亏损、理财/闲置资金、诉讼、退市或面值风险；子公司普通投资或定增（金额 < 50 亿元且非行业龙头）。
 - 同一主题的多家公司个股公告（扩产/定增/解禁等）最多保留 1 条，选金额最大或行业龙头者。
 - 与 A 股无关的海外社会新闻、军事事故/冲突花边、个股八卦不得在「二、」单独成条。
+- 海外整体行情回顾（美股三大指数、费城半导体指数、欧股、日韩/港股指数收涨收跌及涨跌幅汇总）只在「四、国际市场与商品」体现，严禁写入「二、重大产业与政策」；二、只写具体的产业/政策/公司事件（如某公司被移出清单、听证会、发布会、政策、财报）。
 - 「重要」事件优先选入计分依据里含「板块映射」（命中近期有涨停记录的板块）或「产业链」的；无映射、又只是单只个股风险的，优先级排在有映射的行业事件之后。
 
 # 事件拆分与排序（强制，优先级仅次于标题日期）
@@ -3148,6 +3189,17 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         print(
             f"[GEN] 低价值单一个股事件已从「二、」迁回「三、」: {demoted} 条（"
             + "；".join(t[:18] for t in demoted_titles[:4])
+            + "）",
+            flush=True,
+        )
+
+    # 海外整体行情回顾（美股/欧股/日韩/港股指数涨跌汇总）只在「四、国际市场与商品」体现：
+    # 模型仍把它写成「二、」条目时整条删除并重排编号
+    text, recap_dropped, recap_titles = _drop_market_recap_items(text)
+    if recap_dropped:
+        print(
+            f"[GEN] 海外整体行情回顾已从「二、」删除: {recap_dropped} 条（"
+            + "；".join(t[:24] for t in recap_titles[:3])
             + "）",
             flush=True,
         )

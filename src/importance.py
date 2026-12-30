@@ -136,6 +136,37 @@ MARKET_KEYS = (
     "恒指", "恒生", "原油", "黄金", "铜价", "美元指数", "十年期美债",
 )
 
+# 海外整体行情回顾（美股/欧股/日韩/港股等指数收涨收跌、涨跌幅汇总）：
+# 这类内容统一在「四、国际市场与商品」体现，不应在「二、重大产业与政策」单独成条，
+# 也不应作为重要事件/文心预研对象。标题同时命中「指数名 + 涨跌词」且不含具体事件词才算行情回顾。
+RECAP_INDEX_TERMS = (
+    "美股", "三大指数", "道指", "道琼斯", "纳指", "纳斯达克", "标普", "费城半导体", "费半",
+    "欧股", "欧洲股市", "日经", "韩国KOSPI", "KOSPI", "港股", "恒指", "恒生指数",
+    "亚太股市", "全球股市", "隔夜外盘", "外盘",
+)
+RECAP_MOVE_TERMS = (
+    "收跌", "收涨", "收高", "收低", "收报", "报收", "集体涨", "集体跌", "集体收", "全线",
+    "下挫", "走高", "走低", "微跌", "微涨", "平收", "反弹", "回落", "大跌", "大涨", "上涨", "下跌",
+)
+RECAP_EVENT_TERMS = (
+    "政策", "听证", "发布", "推出", "移出", "列入", "制裁", "关税", "财报", "业绩", "融资",
+    "收购", "并购", "投资", "支出", "资本开支", "裁员", "罢工", "CPI", "非农", "降息", "加息",
+    "纪要", "会议", "讲话", "表态", "法案", "禁令", "管制", "评级", "IPO", "上市", "回购",
+    "分红", "集采", "中标", "订单", "合作", "协议", "起诉", "调查", "处罚", "开盘", "盘前",
+)
+
+
+def is_market_recap_event(title: str) -> bool:
+    """海外整体行情回顾（美股/欧股/日韩/港股指数涨跌汇总）：只在「四、国际市场与商品」体现。"""
+    t = re.sub(r"\s+", "", title or "")
+    if not t:
+        return False
+    if not any(k in t for k in RECAP_INDEX_TERMS):
+        return False
+    if not (any(k in t for k in RECAP_MOVE_TERMS) or re.search(r"[涨跌]\s*\d", t)):
+        return False
+    return not any(k in t for k in RECAP_EVENT_TERMS)
+
 _AMOUNT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:亿|万亿)\s*(?:美元|元|港元)")
 _AMOUNT_YI_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万亿|亿|千万)\s*(?:美元|港元|元|人民币)?")
 _PCT_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
@@ -395,6 +426,14 @@ def _score(event: dict, sources: dict, board_records: list = None) -> tuple:
     if is_single and not (leader and not is_risk) and score > 38:
         score = 38
         reasons.append("单一个股封顶38")
+
+    # 海外整体行情回顾封顶：不进「二、」（四、国际市场与商品已覆盖），也不作为重要事件
+    if is_market_recap_event(title):
+        if score > 15:
+            reasons.append(f"海外大盘行情回顾封顶15(原{score})")
+            score = 15
+        else:
+            reasons.append("海外大盘行情回顾")
     return score, seen, reasons
 
 
@@ -431,7 +470,8 @@ def rank(events: list, fetch_result: dict, board_records: list = None) -> list:
     scored.sort(key=lambda x: (-x["importance"], x["_orig"]))
     for i, x in enumerate(scored, 1):
         x["importance_rank"] = i
-        x["importance_level"] = level(x["importance"], i)
+        # 海外整体行情回顾一律标「一般」（即使排名靠前也不按前 3 条强制成条）
+        x["importance_level"] = "一般" if is_market_recap_event(x.get("title") or "") else level(x["importance"], i)
         x.pop("_orig", None)
 
     print(f"[IMPORTANCE] 重要性打分完成：{len(scored)} 条事件，信源 {len(sources)} 个", flush=True)

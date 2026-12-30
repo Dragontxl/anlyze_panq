@@ -99,6 +99,10 @@ def select_events(events: list, board_records: list = None, limit: int = None,
             if skipped is not None:
                 skipped.append({"idx": idx, "title": title, "reason": "整页早报/要闻汇总，非单一事件"})
             continue
+        if importance.is_market_recap_event(title):
+            if skipped is not None:
+                skipped.append({"idx": idx, "title": title, "reason": "海外大盘行情回顾（四、国际市场与商品体现）"})
+            continue
         detail = (e.get("detail") or e.get("summary") or "")
         blob = f"{title} {detail}"
 
