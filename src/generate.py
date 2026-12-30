@@ -2718,17 +2718,19 @@ def _clear_wenxin_perf(text: str) -> tuple:
 
 
 def _sync_related_with_tables(text: str) -> tuple:
-    """兜底同步：让每条事件的「关联标的」与其下方个股表（关注逻辑/风险敞口/替代逻辑）股票同序一致。
+    """个股清单只保留表格：删除每条事件下的「关联标的：…」行，并清理正文对它的引用。
 
-    - 有表且有关联标的 → 关联标的改为表格股票（按表内顺序去重）；
-    - 有表但无关联标的（如 12/29 负面事件的「风险敞口」表）→ 保持原样，不新增关联标的；
-    - 关联标的找不到下方任何个股表 → 删除该行（没有表格可对照的关联标的只会造成不一致）。
+    表格与关联标的本就同源同序（_align_tables_with_directions 用同一候选列表重建），
+    两者并列显示属于重复信息，因此「关联标的」行一律不再输出：
+    - 事件下方有表格（关注逻辑/风险敞口/替代逻辑）→ 删行，正文「结合本条目「关联标的」…」改为指向下方表格；
+    - 事件下方没有任何表格 → 删行，替代方向说明改为「本次未匹配到可验证标的」，避免悬空引用。
+    返回 (新文本, 删除/改写条数)。
     """
     lines = text.splitlines()
-    fixed = dropped = 0
+    dropped = 0
     for lo, hi in reversed(_policy_item_spans(lines)):
         rel_idx = next(
-            (k for k in range(lo, hi) if lines[k].strip().lstrip("-*•· ").startswith("关联标的")),
+            (k for k in range(lo, hi) if lines[k] is not None and lines[k].strip().lstrip("-*•· ").startswith("关联标的")),
             None,
         )
         if rel_idx is None:
@@ -2743,28 +2745,26 @@ def _sync_related_with_tables(text: str) -> tuple:
                 if cols and cols[0] and cols[0] not in seen:
                     seen.add(cols[0])
                     names.append(cols[0])
+        lines[rel_idx] = None
+        dropped += 1
         if not names:
-            lines[rel_idx] = None
-            # 关联标的已删除：引用「关联标的」的替代方向说明改为「本次未匹配到可验证标的」，避免悬空引用
+            # 无表格可对照：引用「关联标的」的替代方向说明改为「本次未匹配到可验证标的」
             for k in range(lo, hi):
                 if k != rel_idx and lines[k] and "「关联标的」" in lines[k]:
                     lines[k] = lines[k].replace(
                         "可结合本条目「关联标的」中的同题材历史涨停股观察", "本次未匹配到可验证标的"
                     ).replace("「关联标的」", "同题材历史涨停股")
-            dropped += 1
-            continue
-        new_line = "关联标的：" + "、".join(names)
-        if lines[rel_idx].strip() != new_line:
-            lines[rel_idx] = new_line
-            fixed += 1
-    if fixed or dropped:
-        print(
-            f"[GEN] 关联标的已与下方个股表对齐：改写 {fixed} 处"
-            + (f"，删除无表格可对照的关联标的 {dropped} 处" if dropped else ""),
-            flush=True,
-        )
+        else:
+            # 有表格：引用「关联标的」的表述改为指向下方个股表
+            for k in range(lo, hi):
+                if k != rel_idx and lines[k] and "「关联标的」" in lines[k]:
+                    lines[k] = lines[k].replace(
+                        "可结合本条目「关联标的」中的同题材历史涨停股观察", "可结合下方个股表中的同题材历史涨停股观察"
+                    ).replace("「关联标的」", "下方个股表")
+    if dropped:
+        print(f"[GEN] 已移除「关联标的」行 {dropped} 处（个股清单以表格为准）", flush=True)
     out = "\n".join(l for l in lines if l is not None)
-    return re.sub(r"\n{3,}", "\n\n", out), fixed + dropped
+    return re.sub(r"\n{3,}", "\n\n", out), dropped
 
 
 def run(events: list, board_records: list, date8: str, out_dir: str,
@@ -2942,7 +2942,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 模板内容禁用：模板示例（下方「模板示例」段）仅提供版式参考，不得逐句复用其表述；任何与模板长句雷同的句子都视为错误。
 - 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
 - 近期表现列强制带日期：格式必须为「X天X板（M/D）」，日期取自板块梯队数据的 trade_date 字段（YYYYMMDD 转为 M/D，如 20260827 → 8/27）。同一只个股即使多日涨停，也只列最近一次涨停的信息，不重复列举历史涨停日。仅当候选来自异动原因库且最近 5 个交易日无涨停记录、也不属于强关联池时，近期表现写「异动关联」；严禁编造日期或连板数。
-- 关联标的行与表格同源：每条「二、」事件条目下的「关联标的：…」由程序在生成后按异动原因库/板块梯队自动追加；模型不要自行编写「关联标的」行，个股表必须直接使用同一批候选（顺序与关联标的一致），严禁从其他事件或板块混入个股；程序生成后会按同一候选列表重建表格。
+- 个股表是唯一的个股清单：不要输出「关联标的：…」行（程序在生成后会删除该行）；每条「二、」事件条目下只保留一张个股表（股票名称\t近期表现\t关注逻辑），程序生成后会按异动原因库/板块梯队/文心预研的同一批候选（最多 8 只）重建表格，模型严禁从其他事件或板块混入个股。
 
 # 负面事件的三方映射（强制，优先级仅低于标题日期）
 - 只要新闻主体出现负面（利空/偏空），必须把结论拆成「受损主体 + 承压方 + 受益方」三方，不得只写一句"影响有限"了事。
@@ -2975,7 +2975,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 当事件标题/正文/影响范围出现明确子概念方向时，该事件个股表必须优先列 direction_match=true 且 direction / limit_up_reason 与事件方向一致的个股，关注逻辑必须写与事件一致的子方向（如「人工智能AIGC」「人工智能AI4S」「人工智能AI医疗智能体」）。
 - 禁止只按连板高度或涨停强度罗列同属大概念但方向不符的个股（例如事件方向为 AIGC / 办公智能体 / AI4S，却把「人工智能AI安全」的连板股列进表格）；方向不符的个股即使连板更高也不得优先列出。
 - 仅当方向一致候选不足时，才可用同大概念的其他涨停股兜底，且关注逻辑不得虚构事件未涉及的方向。
-- 表格中的个股必须与本条「关联标的」完全同源同序（同一候选列表，最多 8 只），关注逻辑与事件方向一致；严禁从其他事件或板块引入个股（如本条讲智能制造，却列 AI安全、电池碳酸锂或其他主题的强关联股）。若本条新闻同时涉及多个主题分支（如光伏、锂电池、智能制造），关联标的与表格须覆盖各分支，不得只列单一分支。程序在生成后会以关联标的同一候选列表重建/校正表格。
+- 表格中的个股必须是本条事件的同一候选列表（最多 8 只），关注逻辑与事件方向一致；严禁从其他事件或板块引入个股（如本条讲智能制造，却列 AI安全、电池碳酸锂或其他主题的强关联股）。若本条新闻同时涉及多个主题分支（如光伏、锂电池、智能制造），表格须覆盖各分支，不得只列单一分支。程序在生成后会以同一候选列表重建/校正表格。
 
 {chain_rule}{wenxin_block}# 公告四分类规则（第三段「公司与个股」）
 - 「公告数据」已由程序分为【日常公告】【停复牌】【地雷阵】【异动公告】四类并滤除法律意见书/会议通知/制度文件等噪音；第三段必须严格按这四类输出，顺序固定：
@@ -3149,7 +3149,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     # 清空「近期表现」列里的「文心关注」（无梯队记录留空）
     text, _ = _clear_wenxin_perf(text)
 
-    # 兜底同步：关联标的必须与下方个股表同源同序
+    # 个股清单只保留表格：删除「关联标的」行（与表格同源同序，属重复信息）并清理正文引用
     text, synced = _sync_related_with_tables(text)
 
     # 个股表「关注逻辑/风险敞口/替代逻辑」列收敛为一句完整短句（去掉半句与冗长罗列）
