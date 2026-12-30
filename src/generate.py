@@ -1147,7 +1147,7 @@ def _event_blobs(lines: list, lo: int, hi: int) -> tuple:
     for k in range(lo, hi):
         raw = lines[k]
         s = raw.strip()
-        if not s or "\t" in raw:
+        if not s or "\t" in raw or s.startswith("|"):
             continue
         s_clean = s.strip("*").strip()
         if s_clean.startswith(("关联标的", "⚠️", "风险提示", "替代方向", "股票名称")):
@@ -1168,16 +1168,103 @@ def _event_blobs(lines: list, lo: int, hi: int) -> tuple:
     return "\n".join(theme_parts), "\n".join(body_parts)
 
 
-def _wenxin_items(report: dict, denied_names: set = None) -> list:
+_SOURCE_TITLE_NAMES = {"东方财富财经早餐", "财联社早报", "第一财经盘前必读", "同花顺早盘", "同花顺7×24"}
+_SOURCE_TITLE_RE = re.compile(
+    r"《新闻联播》|新闻联播.{0,8}要闻|要闻\d+条|^早报$|早盘$|早报$|盘前必读|财经早餐|^(?:东方财富|财联社|同花顺|第一财经)"
+)
+_SOURCE_LIKE_RE = re.compile(
+    r"^(?:\d{1,2}月\d{1,2}日(?:周[一二三四五六日])?\s*)?[《【\[]?"
+    r"(?:新闻联播[》】\]]?(?:\s*要闻)?|要闻\d+条|同花顺(?:早盘|7×24)?|财联社(?:早报)?"
+    r"|东方财富(?:财经早餐)?|第一财经(?:盘前必读)?|盘前必读|财经早餐|7×24|(?:早报|早盘)(?:精选|汇总)?)$"
+)
+
+
+def _is_source_title(title: str) -> bool:
+    """整页早报/栏目名/新闻联播要闻汇总类标题（不是单一事件，不参与文心匹配和标题输出）。"""
+    t = re.sub(r"\s+", "", title or "")
+    if not t:
+        return False
+    if t in _SOURCE_TITLE_NAMES:
+        return True
+    return bool(_SOURCE_TITLE_RE.search(t))
+
+
+_GROUND_SPLIT_RE = re.compile(r"[+、,/，；;|｜\s（）()【】\[\]：:]+")
+
+
+def _ground_tokens(text: str) -> set:
+    """把个股在异动原因库/板块梯队里的概念文本切成可用于新闻比对的词（≥2 字，去公司行为噪声）。
+
+    长词组额外拆出 2~4 字子词，覆盖「机器人减速器」「算力租赁与阿里共建数据中心」这类连写原因。
+    """
+    out = set()
+    for part in _GROUND_SPLIT_RE.split(text or ""):
+        part = part.strip()
+        if len(part) < 2:
+            continue
+        # 只拆 3~4 字子词（不拆 2 字：「半导体设备龙头」拆出「设备」会误命中「设备更新」）
+        cand = [part]
+        if len(part) > 3:
+            for n in (3, 4):
+                for i in range(max(0, len(part) - n + 1)):
+                    cand.append(part[i:i + n])
+        for t in cand:
+            if len(t) < 2 or t.isascii() or t in out:
+                continue
+            if any(w in t for w in _DIR_NOISE_WORDS):
+                continue
+            out.add(t)
+    return out
+
+
+def _grounding_universe(yd_rows: list, board_records: list) -> dict:
+    """panq 已知个股 → 其在异动原因库/板块梯队里的概念词集合（按规范化股票名索引）。"""
+    universe = {}
+    for r in yd_rows or []:
+        key = _norm_stock_name(r.get("stock_name"))
+        if not key:
+            continue
+        txt = (r.get("reason") or "") + " " + " ".join(r.get("labels") or [])
+        universe.setdefault(key, set()).update(_ground_tokens(txt))
+    for r in board_records or []:
+        key = _norm_stock_name(r.get("stock_name"))
+        if not key:
+            continue
+        txt = " ".join(str(r.get(k) or "") for k in ("sector", "limit_up_reason"))
+        universe.setdefault(key, set()).update(_ground_tokens(txt))
+    return universe
+
+
+def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
+                  yd_rows: list = None, board_records: list = None) -> list:
     """把 wenxin.enrich() 的报告整理成「事件 → 文心个股清单」。
 
-    每项 {"idx", "title", "chunks", "picks": [{"name","reason"}]}；过滤 ST 与异动公告证伪的个股，单事件最多 8 只（与个股表上限一致）。
+    每项 {"idx", "title", "chunks", "picks": [{"name","reason"}]}；过滤 ST 与异动公告证伪的个股。
+    相关性把关（有异动原因库/板块梯队数据且能取到源事件时）：
+    1) 文心个股必须出现在 panq 的个股库（异动原因库 ∪ 板块梯队）里——不在库里的外推个股（如与
+       「以旧换新」无基本面关联的半导体龙头）剔除；
+    2) 该个股在库里的概念词（异动原因/概念标签/板块/涨停原因）至少有一个出现在本条新闻原文里，
+       否则视为与事件无关剔除。文心只负责在「与新闻有既有概念关联的已知个股」里优先排序并给关注原因。
     """
     denied = denied_names or set()
-    items = []
+    ground = bool((yd_rows or board_records) and events)
+    universe = _grounding_universe(yd_rows, board_records) if ground else {}
+    items, dropped_unknown, dropped_unrelated = [], 0, 0
     for e in (report or {}).get("events") or []:
         if e.get("status") != "ok":
             continue
+        title = (e.get("title") or "").strip()
+        if not title or _is_source_title(title):
+            continue
+        src_n = None
+        if ground:
+            idx = e.get("idx")
+            src_ev = events[idx - 1] if isinstance(idx, int) and 1 <= idx <= len(events) else {}
+            src_text = (
+                ((src_ev.get("title") or title) + "\n"
+                 + (src_ev.get("detail") or src_ev.get("summary") or ""))[:3000]
+            )
+            src_n = _norm_match_text(src_text)
         picks, seen = [], set()
         for p in e.get("picks") or []:
             raw_name = (p.get("name") or "").strip()
@@ -1187,45 +1274,70 @@ def _wenxin_items(report: dict, denied_names: set = None) -> list:
                 continue
             if raw_name in denied or key in denied:
                 continue
+            if src_n is not None:
+                tokens = universe.get(key)
+                if not tokens:
+                    dropped_unknown += 1
+                    continue
+                if not any(_norm_match_text(t) in src_n for t in tokens):
+                    dropped_unrelated += 1
+                    continue
             seen.add(key)
             picks.append({"name": raw_name, "reason": reason})
         if not picks:
             continue
-        title = (e.get("title") or "").strip()
         items.append({
             "idx": e.get("idx"), "title": title, "chunks": _title_chunks(title),
-            "picks": picks[:8],
+            "picks": picks[:config.WENXIN_MAX_ITEMS],
         })
+    if dropped_unknown or dropped_unrelated:
+        print(
+            f"[GEN] 文心预研：相关性把关剔除 {dropped_unknown + dropped_unrelated} 只个股"
+            f"（不在 panq 个股库 {dropped_unknown} 只、库内概念与本条新闻无交集 {dropped_unrelated} 只）",
+            flush=True,
+        )
     return items
 
 
 def _wenxin_for_blob(theme_blob: str, wenxin_items: list) -> list:
-    """按条目主题文本识别对应的文心预研事件，返回该事件的文心个股清单（无匹配返回空）。
+    """按条目主题文本识别对应的文心预研事件，返回文心个股清单（无匹配返回空）。
 
-    命中条件：文心事件标题的某个 ≥3 字片段出现在条目主题里，或至少 2 个 2 字片段同时出现；多条命中取得分最高者。
+    命中条件：文心事件标题的某个 ≥3 字片段出现在条目主题里，或至少 2 个 2 字片段同时出现；
+    多条文心事件命中时按得分从高到低合并候选（按股票名去重）。
     """
     if not wenxin_items or not theme_blob:
         return []
     tn = _norm_match_text(theme_blob)
-    best, best_score = None, 0
-    for it in wenxin_items:
-        strong = [c for c in it.get("chunks") or [] if len(_norm_match_text(c)) >= 3 and _norm_match_text(c) in tn]
-        weak = {_norm_match_text(c) for c in it.get("chunks") or [] if len(_norm_match_text(c)) == 2 and _norm_match_text(c) in tn}
+    scored = []
+    for order, it in enumerate(wenxin_items):
+        chunks = [_norm_match_text(c) for c in it.get("chunks") or []]
+        strong = [c for c in chunks if len(c) >= 3 and c in tn]
+        weak = {c for c in chunks if len(c) == 2 and c in tn}
         if not strong and len(weak) < 2:
             continue
-        score = sum(len(_norm_match_text(c)) for c in strong) * 10 + len(weak)
-        if score > best_score:
-            best, best_score = it, score
-    return list(best["picks"]) if best else []
+        score = sum(len(c) for c in strong) * 10 + len(weak) * 3
+        scored.append((score, -order, it))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    out, seen = [], set()
+    for _, _, it in scored:
+        for p in it.get("picks") or []:
+            key = _norm_stock_name(p.get("name"))
+            if key and key not in seen:
+                seen.add(key)
+                out.append(p)
+    return out
 
 
 def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
     """把文心个股清单并入候选匹配结果：文心优先（按给出顺序），其余候选保持原顺序，按上限截断。
 
     返回 (合并后的候选, 文心个股 key 集合)。文心候选的 match 直接存关注原因，供「关注逻辑」列采用。
+    文心个股的相关性把关已在上游 _wenxin_items 完成（须在 panq 个股库内且库内概念出现在本条新闻中），
+    这里不再要求它出现在本条事件的同源候选 matches 里，避免把文心找到的库内个股再次筛掉。
     """
+    matches = list(matches or [])
     if not wx_picks:
-        return matches or [], set()
+        return matches, set()
     out, seen, wx_keys = [], set(), set()
     for p in wx_picks:
         key = _norm_stock_name(p["name"])
@@ -1238,7 +1350,7 @@ def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
             "match": p["reason"], "direction_key": "", "direction": "",
             "direction_kind": "", "trade_date": "", "tier": 0,
         })
-    for m in matches or []:
+    for m in matches:
         key = _norm_stock_name(m.get("stock_name"))
         if not key or key in seen:
             continue
@@ -1445,6 +1557,55 @@ def _policy_item_spans(lines: list) -> list:
     return spans
 
 
+_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
+def _md_row_cells(line: str):
+    """解析 Markdown 管道表的一行：返回单元格列表；分隔行返回 "sep"；非表格行返回 None。"""
+    s = line.strip()
+    if not s.startswith("|") or s.count("|") < 2:
+        return None
+    if not s.endswith("|"):
+        s += "|"
+    cells = [c.strip() for c in s[1:-1].split("|")]
+    if cells and all((not c) or _MD_SEP_CELL_RE.match(c.replace(" ", "")) for c in cells):
+        return "sep"
+    return cells
+
+
+def _normalize_markdown_tables(text: str) -> tuple:
+    """把模型偶发的 Markdown 管道表（| a | b | c |）规范成模板要求的 TSV 表格。
+
+    「关联标的」融合、表格方向对齐、负面事件拆分都只识别 TSV 行；模型输出管道表时这些后处理会被整体跳过，
+    导致关联标的与个股表不一致、文心关注/无关个股残留。返回 (规范化后的文本, 转换的表格数)。
+    """
+    lines = text.splitlines()
+    out, i, n, converted = [], 0, len(lines), 0
+    while i < n:
+        line = lines[i]
+        if not (line.strip().startswith("|") and line.count("|") >= 2):
+            out.append(line)
+            i += 1
+            continue
+        block = []
+        while i < n and lines[i].strip().startswith("|") and lines[i].count("|") >= 2:
+            block.append(lines[i])
+            i += 1
+        rows = []
+        for bl in block:
+            cells = _md_row_cells(bl)
+            if cells == "sep" or cells is None:
+                continue
+            if any(c for c in cells):
+                rows.append("\t".join(cells))
+        if len(rows) >= 2:
+            out.extend(rows)
+            converted += 1
+        else:
+            out.extend(block)
+    return "\n".join(out), converted
+
+
 def _tables_in(lines: list, lo: int, hi: int) -> list:
     """返回 [lo, hi) 内的表格区间列表（连续含制表符的行，首行为表头）。"""
     out, i = [], lo
@@ -1510,11 +1671,12 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
                                   wenxin_items: list = None) -> tuple:
     """生成后表格与「关联标的」融合：用同一候选列表重建事件个股表。
 
-    - 仅处理利好/中性事件的「关注逻辑」表；利空/偏空事件由 _check_direction_consistency 处理；
+    - 处理所有事件的「关注逻辑」表（含影响指数标利空、但给出正面关注逻辑的事件）；
+      利空/偏空事件的「风险敞口/替代逻辑」表由 _check_direction_consistency 处理；
     - 候选与「关联标的」共用 `_match_related_stocks` 的同一次匹配逻辑与同一上限（8 只）；
       有文心预研结果的事件，文心个股排在最前（与关联标的同序），其余名额由同源候选补齐，
       彻底移除模型跨事件/跨概念混入的个股行；
-    - 近期表现：板块梯队有近期记录 → X天X板（M/D）；强关联池 → 强关联；文心预研个股 → 文心关注；其余 → 异动关联；
+    - 近期表现：板块梯队有近期记录 → X天X板（M/D）；强关联池 → 强关联；其余（含有文心预研但无梯队记录的个股）→ 留空，不写「文心关注」等字样；
     - 关联标的无候选时保留原表不动；已有行若关注逻辑已含命中方向/概念则沿用。
     返回 (text, 发生改动的事件数)。
     """
@@ -1533,7 +1695,7 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
         body = "\n".join(lines[lo:hi])
         m = re.search(r"影响指数[：:]\s*\**\s*([^|*\n]+)", body)
         level = m.group(1).strip() if m else ""
-        if not level or any(k in level for k in NEG_LEVELS):
+        if not level:
             continue
         logic_tables = []
         for ts, te in _tables_in(lines, lo, hi):
@@ -1586,7 +1748,7 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
             elif key in strong_names:
                 perf = "强关联"
             elif key in wx_keys:
-                perf = "文心关注"
+                perf = ""
             else:
                 perf = "异动关联"
             logic = _direction_display_logic(it)
@@ -1705,6 +1867,15 @@ def _check_direction_consistency(text: str, pool: list) -> str:
         for ts, te in tables:
             header = [c.strip() for c in lines[ts].split("\t")]
             col2 = header[1] if len(header) > 1 else "近期表现"
+            if not is_industry and any("关注逻辑" in h for h in header):
+                # 标利空但给出「关注逻辑」表（事件本身利空有限、同题材受关注/受益）：
+                # 保留该表（已由 _align_tables_with_directions 按同源候选重建），不按承压方整表删除，
+                # 也不再加「替代方向」提示；关联标的由 _sync_related_with_tables 与表同步。
+                for k in range(ts + 1, te):
+                    cols = [c.strip() for c in lines[k].split("\t")]
+                    if cols and cols[0]:
+                        rival_names.add(cols[0])
+                continue
             risk_rows, rival_rows = [], []
             for k in range(ts + 1, te):
                 cols = [c.strip() for c in lines[k].split("\t")]
@@ -1771,14 +1942,19 @@ def _check_direction_consistency(text: str, pool: list) -> str:
                 lines[k] is not None and lines[k].strip().startswith("关联标的")
                 for k in range(lo, hi)
             )
-            if has_related:
-                lines.insert(
-                    pos,
-                    f"替代方向：{primary}同环节的竞争/可替代厂商，可结合本条目「关联标的」中的同题材历史涨停股观察。",
-                )
-            else:
-                lines.insert(pos, f"替代方向：{primary}同环节的竞争/可替代厂商，本次未匹配到可验证标的。")
-            hi += 1
+            has_alt = any(
+                lines[k] is not None and lines[k].strip().startswith("替代方向")
+                for k in range(lo, hi)
+            )
+            if not has_alt:
+                if has_related:
+                    lines.insert(
+                        pos,
+                        f"替代方向：{primary}同环节的竞争/可替代厂商，可结合本条目「关联标的」中的同题材历史涨停股观察。",
+                    )
+                else:
+                    lines.insert(pos, f"替代方向：{primary}同环节的竞争/可替代厂商，本次未匹配到可验证标的。")
+                hi += 1
 
         # 6) 风险提示必须与本条主题同源
         for k in range(lo, hi):
@@ -1837,15 +2013,28 @@ _TITLE_SPLIT = re.compile(
 )
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
 def _title_chunks(title: str) -> list:
-    """把事件标题切成可用于正文比对的片段（去掉动作/连接词，长片段补 3-gram）。"""
-    chunks = []
+    """把事件标题切成可用于正文比对的片段（去掉动作/连接词，长片段补 3-gram）。
+
+    只保留纯汉字片段（至少 2 个汉字）：避免「2027年」「3个类别」里的
+    「202」「027」「27年」这类数字碎片被当成关键词，把无关事件误匹配到同一文心结果。
+    """
+    chunks, seen = [], set()
     for part in _TITLE_SPLIT.split(title or ""):
-        part = part.strip()
-        if len(part) >= 2:
-            chunks.append(part)
-        if len(part) >= 6:
-            chunks.extend(part[i:i + 3] for i in range(len(part) - 2))
+        for seg in _CJK_RUN_RE.findall(part or ""):
+            seg = seg.strip()
+            if len(seg) < 2:
+                continue
+            cand = [seg]
+            if len(seg) >= 6:
+                cand.extend(seg[i:i + 3] for i in range(len(seg) - 2))
+            for c in cand:
+                if c not in seen:
+                    seen.add(c)
+                    chunks.append(c)
     return chunks
 
 
@@ -2174,6 +2363,148 @@ def _sanitize_advice_words(text: str) -> tuple:
     return text, changed
 
 
+def _clean_event_title(title: str) -> str:
+    """去掉事件标题尾部的信源/栏目名（如「——同花顺早盘」「——12月29日《新闻联播》要闻」）。"""
+    t = (title or "").strip()
+    if not t:
+        return t
+    m = re.search(r"\s*[（(【\[]([^（）()【】\[\]]{2,24})[）)】\]]\s*$", t)
+    if m and _SOURCE_LIKE_RE.search(m.group(1).strip()):
+        t = t[:m.start()].strip()
+    while True:
+        parts = re.split(r"\s*[—–]{1,2}\s*", t)
+        if len(parts) >= 2 and _SOURCE_LIKE_RE.search(parts[-1].strip()):
+            t = "——".join(p.strip() for p in parts[:-1]).strip()
+            continue
+        break
+    m2 = re.search(
+        r"[，,、\s]*(?:\d{1,2}月\d{1,2}日(?:周[一二三四五六日])?\s*)?[《【]?新闻联播[》】]?\s*要闻(?:\d+条)?\s*$"
+        r"|[，,、\s]*(?:同花顺早盘|同花顺7×24|财联社早报|东方财富财经早餐|第一财经盘前必读|盘前必读|财经早餐)\s*$",
+        t,
+    )
+    if m2 and m2.start() > 0:
+        t = t[:m2.start()].strip(" ，,、—–-")
+    return t.strip()
+
+
+def _sanitize_source_titles(text: str) -> tuple:
+    """清理「二、」每条事件标题尾部的信源/栏目名，返回 (文本, 修正条数)。"""
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("二、")), None)
+    if lo is None:
+        return text, 0
+    hi = next(
+        (i for i, l in enumerate(lines) if i > lo and re.match(r"^[三四五六七]、", l.strip())),
+        len(lines),
+    )
+    fixed = 0
+    for i in range(lo + 1, hi):
+        m = re.match(r"^(\s*\d+[.、]\s*)(.*)$", lines[i])
+        if not m:
+            continue
+        cleaned = _clean_event_title(m.group(2)) or "产业动态"
+        if cleaned != m.group(2):
+            lines[i] = m.group(1) + cleaned
+            fixed += 1
+    if fixed:
+        print(f"[GEN] 事件标题已清理信源/栏目名 {fixed} 处", flush=True)
+    return "\n".join(lines), fixed
+
+
+_SOURCE_MENTION_RE = re.compile(
+    r"东方财富财经早餐|财联社早报|第一财经盘前必读|同花顺早盘|同花顺7×24"
+    r"|(?:\d{1,2}月\d{1,2}日(?:周[一二三四五六日])?\s*)?[《【]?新闻联播[》】]?\s*要闻(?:\d+条)?"
+)
+
+
+def _sanitize_source_mentions(text: str) -> tuple:
+    """清理正文中残留的早报/栏目名表述（如「今日财联社早报核心增量信息」），返回 (文本, 清理处数)。"""
+    fixed = len(_SOURCE_MENTION_RE.findall(text))
+    if not fixed:
+        return text, 0
+    out = _SOURCE_MENTION_RE.sub("", text)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"(?m)^[ \t]*[：:，,、]\s*", "", out)
+    return out, fixed
+
+
+_TABLE_LOGIC_SUFFIX = ("关注逻辑", "风险敞口", "替代逻辑")
+
+
+def _clear_wenxin_perf(text: str) -> tuple:
+    """清空个股表「近期表现」列中的「文心关注」：该列只填板块梯队/强关联记录，无记录留空。"""
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("二、")), None)
+    if lo is None:
+        return text, 0
+    hi = next(
+        (i for i, l in enumerate(lines) if i > lo and re.match(r"^[三四五六七]、", l.strip())),
+        len(lines),
+    )
+    fixed = 0
+    for i in range(lo, hi):
+        if "\t" not in lines[i]:
+            continue
+        cols = lines[i].split("\t")
+        if len(cols) >= 3 and cols[1].strip().strip("*") == "文心关注":
+            cols[1] = ""
+            lines[i] = "\t".join(cols)
+            fixed += 1
+    if fixed:
+        print(f"[GEN] 已清空个股表「近期表现」列中的「文心关注」{fixed} 处", flush=True)
+    return "\n".join(lines), fixed
+
+
+def _sync_related_with_tables(text: str) -> tuple:
+    """兜底同步：让每条事件的「关联标的」与其下方个股表（关注逻辑/风险敞口/替代逻辑）股票同序一致。
+
+    - 有表且有关联标的 → 关联标的改为表格股票（按表内顺序去重）；
+    - 有表但无关联标的（如 12/29 负面事件的「风险敞口」表）→ 保持原样，不新增关联标的；
+    - 关联标的找不到下方任何个股表 → 删除该行（没有表格可对照的关联标的只会造成不一致）。
+    """
+    lines = text.splitlines()
+    fixed = dropped = 0
+    for lo, hi in reversed(_policy_item_spans(lines)):
+        rel_idx = next(
+            (k for k in range(lo, hi) if lines[k].strip().lstrip("-*•· ").startswith("关联标的")),
+            None,
+        )
+        if rel_idx is None:
+            continue
+        names, seen = [], set()
+        for ts, te in _tables_in(lines, lo, hi):
+            header = [c.strip() for c in lines[ts].split("\t")]
+            if not (len(header) >= 3 and any(h.endswith(_TABLE_LOGIC_SUFFIX) for h in header)):
+                continue
+            for k in range(ts + 1, te):
+                cols = [c.strip() for c in lines[k].split("\t")]
+                if cols and cols[0] and cols[0] not in seen:
+                    seen.add(cols[0])
+                    names.append(cols[0])
+        if not names:
+            lines[rel_idx] = None
+            # 关联标的已删除：引用「关联标的」的替代方向说明改为「本次未匹配到可验证标的」，避免悬空引用
+            for k in range(lo, hi):
+                if k != rel_idx and lines[k] and "「关联标的」" in lines[k]:
+                    lines[k] = lines[k].replace(
+                        "可结合本条目「关联标的」中的同题材历史涨停股观察", "本次未匹配到可验证标的"
+                    ).replace("「关联标的」", "同题材历史涨停股")
+            dropped += 1
+            continue
+        new_line = "关联标的：" + "、".join(names)
+        if lines[rel_idx].strip() != new_line:
+            lines[rel_idx] = new_line
+            fixed += 1
+    if fixed or dropped:
+        print(
+            f"[GEN] 关联标的已与下方个股表对齐：改写 {fixed} 处"
+            + (f"，删除无表格可对照的关联标的 {dropped} 处" if dropped else ""),
+            flush=True,
+        )
+    out = "\n".join(l for l in lines if l is not None)
+    return re.sub(r"\n{3,}", "\n\n", out), fixed + dropped
+
+
 def run(events: list, board_records: list, date8: str, out_dir: str,
         yd_rows: list = None, poster_data: list = None,
         events_limit_down: list = None, prev_trade_date: str = None,
@@ -2215,20 +2546,6 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         if d.get("stock_name")
     }
 
-    # 百度文心预研结果（可能刺激个股涨停的新闻先由文心给出个股清单；不可用时为空，自动沿用原有方法）
-    wenxin_items = _wenxin_items(wenxin_report, denied_names)
-    wenxin_block = wenxin.prompt_block(wenxin_items)
-    if wenxin_items:
-        print(
-            f"[GEN] 文心预研：{len(wenxin_items)} 条事件、"
-            f"{sum(len(it['picks']) for it in wenxin_items)} 只个股注入提示词并优先置顶（"
-            + "；".join(f"{it['idx']}.{it['title'][:14]}" for it in wenxin_items[:5])
-            + "）",
-            flush=True,
-        )
-    else:
-        print("[GEN] 文心预研：无可用结果，按 panq 原有方法选取个股", flush=True)
-
     if denied_names:
         yd_effective = [
             r for r in (yd_rows or [])
@@ -2241,6 +2558,24 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     else:
         yd_effective = yd_rows or []
         board_effective = board_records or []
+
+    # 百度文心预研结果（可能刺激个股涨停的新闻先由文心给出个股清单；不可用时为空，自动沿用原有方法）
+    # 相关性把关：有板块梯队/异动原因库数据时，文心个股须落在该事件的 panq 同源候选内，否则剔除
+    wenxin_items = _wenxin_items(
+        wenxin_report, denied_names, events=events,
+        yd_rows=yd_effective, board_records=board_effective,
+    )
+    wenxin_block = wenxin.prompt_block(wenxin_items)
+    if wenxin_items:
+        print(
+            f"[GEN] 文心预研：{len(wenxin_items)} 条事件、"
+            f"{sum(len(it['picks']) for it in wenxin_items)} 只个股注入提示词并优先置顶（"
+            + "；".join(f"{it['idx']}.{it['title'][:14]}" for it in wenxin_items[:5])
+            + "）",
+            flush=True,
+        )
+    else:
+        print("[GEN] 文心预研：无可用结果，按 panq 原有方法选取个股", flush=True)
 
     # 按新闻筛选相关板块个股，降低 token 量
     relevant = boards.filter_by_news(board_effective, news_text)
@@ -2334,6 +2669,8 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 美股强制写入：若当日新闻出现美股三大指数、费城半导体指数或龙头科技股的涨跌幅，必须写入「国际市场与商品」的美股条目；该类数据与该事件在「重大产业与政策」中是否已提及无关。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
+- 标题禁止带信源/栏目名：事件标题写成「<主题>——<新闻事实标题>」，严禁在标题或正文中出现「同花顺早盘」「财联社早报」「东方财富财经早餐」「第一财经盘前必读」「《新闻联播》要闻」「同花顺7×24」等信源/栏目名；整页早报或要闻汇总不能作为单条事件。
+- 表格格式：所有个股表、策略表必须使用制表符（Tab）分隔的纯文本行（与模板示例一致），严禁使用 Markdown 管道表（| ... |）及 |---|---| 分隔行。
 - 模板骨架约束：模板示例中的 `<......>` 均为待填占位符，必须替换为当日真实内容；严禁把尖括号占位符本身、或占位符内的说明文字（如「取自当日新闻」）输出到纪要中。模板中的段落顺序与表格列名可以沿用，其余文字一律全新撰写。
 - 模板内容禁用：模板示例（下方「模板示例」段）仅提供版式参考，不得逐句复用其表述；任何与模板长句雷同的句子都视为错误。
 - 空段处理：模板中的「（……则省略）」提示表示该段可整段不输出，不要保留提示文字或写「无数据」。
@@ -2469,6 +2806,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
         elif repaired:
             print("[GEN][WARN] 修复重写篇幅不足首版一半，已弃用", flush=True)
 
+    # Markdown 管道表统一规范为模板要求的 TSV 表格（后续关联标的融合/方向校验只识别 TSV 行）
+    text, md_tables = _normalize_markdown_tables(text or "")
+    if md_tables:
+        print(f"[GEN] 已将 {md_tables} 处 Markdown 管道表规范为 TSV 表格", flush=True)
+
     # 占位符泄漏清理：删除含 <......> 占位符的行（模板占位未被替换时）
     text, dropped = _drop_placeholder_lines(text)
     if dropped:
@@ -2496,6 +2838,12 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     # 异动公告联动校验：被异动公告证伪的题材关联标的降级为风险提示
     text, downgraded = _apply_abnormal_downgrade(text, abnormal_denials)
 
+    # 清理事件标题与正文里的信源/栏目名（「——同花顺早盘」「——财联社早报」「——12月29日《新闻联播》要闻」等）
+    text, src_titles = _sanitize_source_titles(text)
+    text, src_mentions = _sanitize_source_mentions(text)
+    if src_mentions:
+        print(f"[GEN] 已清理正文中的早报/栏目名表述 {src_mentions} 处", flush=True)
+
     # 二段每条事件下补「关联标的」一行（确定性取自文心预研/异动原因库/板块梯队，排除被证伪标的）
     text, attached = _attach_related_symbols(
         text, yd_effective, board_effective, wenxin_items=wenxin_items
@@ -2509,6 +2857,12 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)
+
+    # 清空「近期表现」列里的「文心关注」（无梯队记录留空）
+    text, _ = _clear_wenxin_perf(text)
+
+    # 兜底同步：关联标的必须与下方个股表同源同序
+    text, synced = _sync_related_with_tables(text)
 
     # 统一「策略见解」标题并清除投资建议类措辞
     text, _ = _sanitize_advice_words(text)

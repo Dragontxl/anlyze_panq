@@ -29,6 +29,15 @@ NEGATIVE_WORDS = (
 )
 
 _META_WORDS = re.compile(r"(方向|标的|关注|如下|以下|总结|结论|逻辑|股票|个股|梯队|板块|思路|建议|原因|映射)")
+_SOURCE_TITLE_RE = re.compile(
+    r"《新闻联播》|新闻联播.{0,8}要闻|要闻\d+条|^早报$|早盘$|早报$|盘前必读|财经早餐|^(?:东方财富|财联社|同花顺|第一财经)"
+)
+
+
+def _is_roundup_title(title: str) -> bool:
+    """整页早报、新闻联播要闻汇总等不是单一事件，不交给文心。"""
+    t = re.sub(r"\s+", "", title or "")
+    return bool(t) and bool(_SOURCE_TITLE_RE.search(t))
 
 
 def resolve_chatbaidu_dir() -> str:
@@ -85,6 +94,10 @@ def select_events(events: list, board_records: list = None, limit: int = None,
     for idx, e in enumerate(events or [], 1):
         title = (e.get("title") or "").strip()
         if not title:
+            continue
+        if _is_roundup_title(title):
+            if skipped is not None:
+                skipped.append({"idx": idx, "title": title, "reason": "整页早报/要闻汇总，非单一事件"})
             continue
         detail = (e.get("detail") or e.get("summary") or "")
         blob = f"{title} {detail}"
@@ -233,7 +246,7 @@ def prompt_block(items: list) -> str:
         "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容与个股近期市场表现给出“股票名称：关注原因”。",
         "- 这些个股属于允许的数据源：对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
         "「关注逻辑」直接采用文心给出的关注原因（可精简，不得改变原意）；"
-        "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录写「强关联」或「文心关注」。",
+        "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录留空；不要写「文心关注」等字样。",
         "- 文心只提供个股与关注方向：事件的影响指数（利好/利空）与影响范围仍按新闻原文判断，不得因文心回复把利空当利好。",
         "- 文心未列个股的事件（或未出现在本段的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股。",
     ]
