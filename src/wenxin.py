@@ -192,7 +192,8 @@ def build_question(event: dict, board_records: list = None) -> str:
         "这是一条盘前新闻，请结合新闻内容和个股近期的市场表现（如近期涨跌幅、量能变化、是否已连板或出现异动）"
         "分析可能刺激今天哪些股票涨停。请给出股票名称和简要的关注原因。回复必须严格遵守以下格式："
         f"只输出股票条目，每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；"
-        "每条关注原因必须是一句完整短句（不超过20字），不要半句话，不要堆砌多项数据；"
+        "每条关注原因必须是一句完整短句（不超过20字），只写该股与新闻的题材/业务关联，"
+        "不要写连板天数、涨停、涨跌幅、主力资金等行情数据（这些由系统按真实行情填写）；"
         f"全文（含标点）不超过{config.WENXIN_MAX_CHARS}字；不要输出开场白、标题、编号、表格、总结、风险提示或免责声明，"
         "不要输出条目以外的任何文字。"
     )
@@ -203,6 +204,82 @@ def build_question(event: dict, board_records: list = None) -> str:
 _REASON_TAIL = (
     "自身即为", "即为", "以及", "包括", "其中", "主要是", "主要", "有望", "等", "并", "且", "而",
 )
+
+
+# 行情表现类表述：文心回复/模型偶尔把「X天X板、涨停、涨超N%、主力净流入」写进关注原因，
+# 这些数据未经行情/板块梯队核对（如「荣联科技：三天两板」实际板块梯队最新为 1 天 1 板），
+# 容易与实际不符；近期表现只以表格「近期表现」列（板块梯队真实数据）为准，关注原因只保留题材逻辑。
+_PERF_CLAIM_RES = (
+    re.compile(r"[一二三四五六七八九十两\d]+\s*[天日]\s*[一二三四五六七八九十两\d]+\s*板"),
+    re.compile(r"[一二三四五六七八九十两\d]+\s*连板"),
+    re.compile(r"\d+\s*cm\s*(?:涨停|跌停)", re.I),
+    re.compile(r"(?:首板|涨停|跌停|封板|一字板|地天板|晋级)"),
+    re.compile(r"(?:涨|跌)(?:超|近|逾|约)?\s*\d+(?:\.\d+)?\s*%"),
+    re.compile(r"封单[^，,。；;、]*"),
+    re.compile(r"主力(?:净)?(?:流入|流出|抢筹|加仓|减仓)[^，,。；;、]*"),
+    re.compile(r"资金(?:承接|抢筹|回流|流入|关注)[^，,。；;、]*"),
+    re.compile(r"近\s*\d+\s*[日个]"),
+    re.compile(r"连续(?:调整|回调|下跌|上涨|大涨|大跌)"),
+    re.compile(r"回调|反弹预期"),
+    re.compile(r"(?:缩量|放量|连阴|连阳|超跌|回踩|洗盘)"),
+    re.compile(r"\d+\s*板"),
+)
+# 去掉行情表述后残留在分句首尾的虚词（只在命中行情表述的分句上做首尾清理）
+_PERF_EDGE_TOKENS = (
+    "盘中一度", "今日", "昨日", "今天", "昨天", "早盘", "盘中", "盘初", "开盘", "收盘", "尾盘",
+    "一度", "近期", "此前", "前期", "目前", "当前", "斩获", "走出", "录得", "封上", "封住", "现报",
+    "仍有", "连续", "顺势", "且", "并", "又", "已", "现", "后", "曾", "仍", "封", "则", "也", "均", "都",
+    "涨", "跌", "超", "近", "逾", "约", "达", "收", "报", "即",
+)
+_PERF_EDGE_HEAD_RE = re.compile(
+    "(?:" + "|".join(re.escape(t) for t in sorted(_PERF_EDGE_TOKENS, key=len, reverse=True)) + ")+"
+)
+_PERF_EDGE_TAIL_RE = re.compile(
+    "(?:" + "|".join(re.escape(t) for t in sorted(_PERF_EDGE_TOKENS, key=len, reverse=True)) + ")$"
+)
+
+
+def _strip_perf_edges(clause: str) -> str:
+    c = clause.strip(" ，,、")
+    for _ in range(8):
+        m = _PERF_EDGE_HEAD_RE.match(c)
+        if m and m.end() > 0:
+            c = c[m.end():].strip(" ，,、")
+            continue
+        m = _PERF_EDGE_TAIL_RE.search(c)
+        if m and m.start() < len(c):
+            c = c[:m.start()].strip(" ，,、")
+            continue
+        break
+    return c
+
+
+def strip_perf_claims(text: str) -> str:
+    """去掉关注原因里的行情表现类表述（X天X板/涨停/涨超N%/主力净流入…），只保留题材逻辑。
+
+    按分句处理：命中行情类表述的分句，去掉该表述及首尾虚词后若不足 4 字（整句都是行情数据）
+    则整句删除；剩余部分（如「网安龙头11天7板」→「网安龙头」）保留。
+    """
+    s = str(text or "")
+    if not any(r.search(s) for r in _PERF_CLAIM_RES):
+        return s
+    parts = re.split(r"([，,；;。])", s)
+    out = []
+    for k in range(0, len(parts), 2):
+        clause, sep = parts[k], (parts[k + 1] if k + 1 < len(parts) else "")
+        if clause and any(r.search(clause) for r in _PERF_CLAIM_RES):
+            for r in _PERF_CLAIM_RES:
+                clause = r.sub("", clause)
+            clause = _strip_perf_edges(clause)
+            if len(clause) < 4:
+                continue  # 整句都是行情表现，丢弃
+        clause = clause.strip()
+        if clause:
+            out.append((clause, sep))
+    if not out:
+        return ""
+    res = "".join(c + sp for c, sp in out).strip("，,；;。 ")
+    return res
 
 
 def tidy_reason(reason: str, limit: int = 24) -> str:
@@ -236,7 +313,7 @@ def tidy_reason(reason: str, limit: int = 24) -> str:
             x = _strip_tail(x2)
         return x
 
-    s = _clean(s)
+    s = _clean(strip_perf_claims(s))
     if len(s) > limit:
         cut = max(s.rfind(ch, 0, limit + 1) for ch in "，,；;、。")
         s = s[:cut] if cut >= 6 else s[:limit]
@@ -264,7 +341,9 @@ def parse_picks(answer: str) -> list:
             continue
         if not reason or name in seen:
             continue
-        reason = tidy_reason(reason) or reason[:24]
+        # 关注原因只保留题材逻辑：先去掉未经核实的行情表现（X天X板/涨停/涨跌幅/资金流），
+        # 再收敛成完整短句；若原文全是行情数据，退回中性的「同题材活跃个股」
+        reason = tidy_reason(reason) or "同题材活跃个股"
         seen.add(name)
         picks.append({"name": name, "reason": reason})
         if len(picks) >= config.WENXIN_MAX_ITEMS:
@@ -291,7 +370,8 @@ def prompt_block(items: list) -> str:
         "# 文心预研结果（程序已先请百度文心针对下方可能刺激个股涨停的新闻给出个股清单，可直接使用）",
         "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容与个股近期市场表现给出“股票名称：关注原因”。",
         "- 这些个股属于允许的数据源：对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
-        "「关注逻辑」直接采用文心给出的关注原因（精简为一句完整短句、不超过24字，不得改变原意，不要写成半句或长篇数据罗列）；"
+        "「关注逻辑」直接采用文心给出的关注原因（精简为一句完整短句、不超过24字，不得改变原意，不要写成半句或长篇数据罗列；"
+        "不得写入连板天数/涨停/涨跌幅/主力资金等行情数据，近期表现只以「近期表现」列的真实板块梯队数据为准）；"
         "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录留空；不要写「文心关注」等字样。",
         "- 文心只提供个股与关注方向：事件的影响指数（利好/利空）与影响范围仍按新闻原文判断，不得因文心回复把利空当利好。",
         "- 文心未列个股的事件（或未出现在本段的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股。",
