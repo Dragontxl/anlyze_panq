@@ -156,16 +156,33 @@ RECAP_EVENT_TERMS = (
 )
 
 
+# 每日盘面/行情综述类标题（非单一事件）：如「12月29日全球金融市场行情及盘面表现」「A股收评：沪指…」
+# 命中任一综述词 + 任一市场范围词、且不含具体事件词才算，避免误伤「…行情回暖」这类行业新闻。
+RECAP_SUMMARY_TERMS = (
+    "盘面表现", "盘面回顾", "盘面综述", "盘面点评",
+    "行情回顾", "行情综述", "行情及盘面", "行情点评",
+    "市场回顾", "市场综述", "走势回顾", "收盘综述", "收盘点评",
+    "收评", "午评",
+)
+RECAP_SCOPE_TERMS = (
+    "金融市场", "全球市场", "全球股市", "股市", "A股", "港股", "两市", "大盘",
+    "期市", "期货", "ETF", "市场", "盘面",
+)
+
+
 def is_market_recap_event(title: str) -> bool:
-    """海外整体行情回顾（美股/欧股/日韩/港股指数涨跌汇总）：只在「四、国际市场与商品」体现。"""
+    """整体行情回顾（① 美股/欧股/日韩/港股指数涨跌汇总；② 每日盘面/行情综述类标题）：
+    只在「四、国际市场与商品」体现，不进「二、」、也不作为重要事件/文心预研对象。"""
     t = re.sub(r"\s+", "", title or "")
     if not t:
         return False
-    if not any(k in t for k in RECAP_INDEX_TERMS):
+    if any(k in t for k in RECAP_EVENT_TERMS):
         return False
-    if not (any(k in t for k in RECAP_MOVE_TERMS) or re.search(r"[涨跌]\s*\d", t)):
-        return False
-    return not any(k in t for k in RECAP_EVENT_TERMS)
+    if any(k in t for k in RECAP_INDEX_TERMS) and (
+        any(k in t for k in RECAP_MOVE_TERMS) or re.search(r"[涨跌]\s*\d", t)
+    ):
+        return True
+    return any(k in t for k in RECAP_SUMMARY_TERMS) and any(k in t for k in RECAP_SCOPE_TERMS)
 
 _AMOUNT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:亿|万亿)\s*(?:美元|元|港元)")
 _AMOUNT_YI_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万亿|亿|千万)\s*(?:美元|港元|元|人民币)?")
@@ -430,10 +447,10 @@ def _score(event: dict, sources: dict, board_records: list = None) -> tuple:
     # 海外整体行情回顾封顶：不进「二、」（四、国际市场与商品已覆盖），也不作为重要事件
     if is_market_recap_event(title):
         if score > 15:
-            reasons.append(f"海外大盘行情回顾封顶15(原{score})")
+            reasons.append(f"整体行情回顾封顶15(原{score})")
             score = 15
         else:
-            reasons.append("海外大盘行情回顾")
+            reasons.append("整体行情回顾")
     return score, seen, reasons
 
 

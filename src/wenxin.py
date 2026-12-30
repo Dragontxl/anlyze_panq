@@ -29,7 +29,12 @@ NEGATIVE_WORDS = (
     "价格战", "产能过剩", "禁令", "反倾销", "诉讼", "冻结", "事故", "终止", "违规",
 )
 
-_META_WORDS = re.compile(r"(方向|标的|关注|如下|以下|总结|结论|逻辑|股票|个股|梯队|板块|思路|建议|原因|映射)")
+# 元信息词：文心回复里偶尔夹带「按新闻原文格式判断」「说明：…」这类说明行，
+# 不能当成股票名解析（如「按新闻原文格式判断：…」）
+_META_WORDS = re.compile(
+    r"(方向|标的|关注|如下|以下|总结|结论|逻辑|股票|个股|梯队|板块|思路|建议|原因|映射"
+    r"|判断|格式|原文|新闻|回复|回答|输出|说明|要求|规则|模板|提示|示例|按照|上述)"
+)
 _SOURCE_TITLE_RE = re.compile(
     r"《新闻联播》|新闻联播.{0,8}要闻|要闻\d+条|^早报$|早盘$|早报$|盘前必读|财经早餐|^(?:东方财富|财联社|同花顺|第一财经)"
 )
@@ -101,7 +106,7 @@ def select_events(events: list, board_records: list = None, limit: int = None,
             continue
         if importance.is_market_recap_event(title):
             if skipped is not None:
-                skipped.append({"idx": idx, "title": title, "reason": "海外大盘行情回顾（四、国际市场与商品体现）"})
+                skipped.append({"idx": idx, "title": title, "reason": "整体行情回顾（四、国际市场与商品体现）"})
             continue
         detail = (e.get("detail") or e.get("summary") or "")
         blob = f"{title} {detail}"

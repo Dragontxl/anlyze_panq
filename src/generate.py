@@ -1240,6 +1240,42 @@ def _grounding_universe(yd_rows: list, board_records: list) -> dict:
     return universe
 
 
+# 相关性把关的概念别名族：(新闻侧用词, 库内概念词子串)。
+# 新闻与异动原因库/板块梯队对同一方向的用词常常不同（如听证会「AI风险及监管」vs 库内「AI安全」、
+# 谷歌「网络攻击/黑客窃取」vs「网络安全」、「组合驾驶辅助」vs「自动驾驶」）；源文命中任一新闻侧
+# 用词时，库内概念词只要含任一库内侧子串即视为与新闻相关。只收语义明确同指一个方向的词，
+# 不放宽到「半导体/人工智能」这类泛概念，避免把无关个股（如以旧换新时的半导体龙头）放进来。
+_GROUND_CONCEPT_FAMILIES = (
+    # AI 安全 / 网络安全 / 数据安全
+    (
+        ("ai安全", "ai风险", "ai监管", "安全监管", "网络安全", "网络攻击", "黑客",
+         "窃密", "窃取", "数据泄露", "数据泄漏", "信息泄露", "信息安全", "数据安全",
+         "ai治理", "代码被盗"),
+        ("ai安全", "al安全", "网络安全", "数据安全", "信息安全", "算力安全",
+         "安全通信", "星端安全", "卫星安全", "金融安全", "接口安全", "安全测试"),
+    ),
+    # 智能驾驶 / 组合驾驶辅助强标
+    (
+        ("组合驾驶辅助", "驾驶辅助", "辅助驾驶", "智能网联", "自动驾驶", "无人驾驶",
+         "robotaxi", "自主驾驶", "智驾"),
+        ("自动驾驶", "无人驾驶", "智能驾驶", "驾驶辅助", "智能座舱", "智慧座舱",
+         "智慧座仓", "智驾", "车联网", "线控", "激光雷达"),
+    ),
+)
+
+
+def _ground_family_hit(tokens: set, src_n: str) -> bool:
+    """库内概念词与源文用词不同但同指一个方向（见 _GROUND_CONCEPT_FAMILIES）时视为相关。"""
+    if not tokens or not src_n:
+        return False
+    norm_tokens = [_norm_match_text(t) for t in tokens]
+    for src_terms, tok_terms in _GROUND_CONCEPT_FAMILIES:
+        if any(t in src_n for t in src_terms):
+            if any(tt in nt for nt in norm_tokens for tt in tok_terms):
+                return True
+    return False
+
+
 _MATCH_SRC_MIN_COV = 0.12
 _MATCH_SRC_MIN_SHARED = 6
 _MATCH_NGRAM = 4
@@ -1264,8 +1300,9 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
     相关性把关（有异动原因库/板块梯队数据且能取到源事件时）：
     1) 文心个股必须出现在 panq 的个股库（异动原因库 ∪ 板块梯队）里——不在库里的外推个股（如与
        「以旧换新」无基本面关联的半导体龙头）剔除；
-    2) 该个股在库里的概念词（异动原因/概念标签/板块/涨停原因）至少有一个出现在本条新闻原文里，
-       否则视为与事件无关剔除。文心只负责在「与新闻有既有概念关联的已知个股」里优先排序并给关注原因。
+    2) 该个股在库里的概念词（异动原因/概念标签/板块/涨停原因）至少有一个出现在本条新闻原文里
+       （或与原文字词同指一个方向，见 _GROUND_CONCEPT_FAMILIES），否则视为与事件无关剔除。
+       文心只负责在「与新闻有既有概念关联的已知个股」里优先排序并给关注原因。
     """
     denied = denied_names or set()
     ground = bool((yd_rows or board_records) and events)
@@ -1311,7 +1348,7 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
                 if not tokens:
                     dropped_unknown += 1
                     continue
-                if not any(_norm_match_text(t) in src_n for t in tokens):
+                if not any(_norm_match_text(t) in src_n for t in tokens) and not _ground_family_hit(tokens, src_n):
                     dropped_unrelated += 1
                     continue
             seen.add(key)
@@ -1772,7 +1809,7 @@ def _demote_low_value_events(text: str) -> tuple:
 
 
 def _drop_market_recap_items(text: str) -> tuple:
-    """删除模型误写进「二、」的海外整体行情回顾条目（美股/欧股/日韩/港股指数涨跌汇总）。
+    """删除模型误写进「二、」的整体行情回顾条目（美股/欧股/日韩/港股指数涨跌汇总、每日盘面/行情综述）。
 
     这类整体情况统一在「四、国际市场与商品」体现，不应在「二、重大产业与政策」重复成条；
     判定取条目「——」后的事实标题（无分隔符则取整行标题）交给 importance.is_market_recap_event。
