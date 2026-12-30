@@ -191,11 +191,57 @@ def build_question(event: dict, board_records: list = None) -> str:
     tail = (
         "这是一条盘前新闻，请结合新闻内容和个股近期的市场表现（如近期涨跌幅、量能变化、是否已连板或出现异动）"
         "分析可能刺激今天哪些股票涨停。请给出股票名称和简要的关注原因。回复必须严格遵守以下格式："
-        f"只输出股票条目，每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；每条原因尽量简短；"
+        f"只输出股票条目，每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；"
+        "每条关注原因必须是一句完整短句（不超过20字），不要半句话，不要堆砌多项数据；"
         f"全文（含标点）不超过{config.WENXIN_MAX_CHARS}字；不要输出开场白、标题、编号、表格、总结、风险提示或免责声明，"
         "不要输出条目以外的任何文字。"
     )
     return body + tail
+
+
+# 关注原因里不能作为句尾的悬空词（截断或模型写出半句时清理）
+_REASON_TAIL = (
+    "自身即为", "即为", "以及", "包括", "其中", "主要是", "主要", "有望", "等", "并", "且", "而",
+)
+
+
+def tidy_reason(reason: str, limit: int = 24) -> str:
+    """把关注原因整理成一句完整短句：去掉悬空尾词，过长时截到分句边界。
+
+    文心/模型输出偶尔是半句话（如「…自身即为」）或长篇罗列，这里统一收敛为
+    一句完整短句（默认不超过 24 字；表格「关注逻辑」列用 30 字）。
+    """
+    s = re.sub(r"\s+", " ", str(reason or "")).strip().strip("*\x60 ")
+
+    def _strip_tail(x: str) -> str:
+        changed = True
+        while changed and x:
+            changed = False
+            x = x.rstrip(" ，,、；;：:—-")
+            for t in _REASON_TAIL:
+                if x.endswith(t) and len(x) > len(t):
+                    x = x[: -len(t)]
+                    changed = True
+                    break
+        return x
+
+    def _clean(x: str) -> str:
+        x = _strip_tail(x)
+        # 去掉不成句的日期尾巴（如「…，12月28」缺「日」）、孤立数字尾巴
+        x2 = re.sub(r"[，,、；;]?\s*\d{1,2}月(?:\d{1,2})?$", "", x)
+        if x2 != x:
+            x = _strip_tail(x2)
+        x2 = re.sub(r"[，,、；;]?\s*\d+(?:\.\d+)?$", "", x)
+        if x2 != x and len(x) > len(x2) + 4:  # 只剩「涨超14」这类残尾才去掉
+            x = _strip_tail(x2)
+        return x
+
+    s = _clean(s)
+    if len(s) > limit:
+        cut = max(s.rfind(ch, 0, limit + 1) for ch in "，,；;、。")
+        s = s[:cut] if cut >= 6 else s[:limit]
+        s = _clean(s)
+    return s
 
 
 def parse_picks(answer: str) -> list:
@@ -218,8 +264,9 @@ def parse_picks(answer: str) -> list:
             continue
         if not reason or name in seen:
             continue
+        reason = tidy_reason(reason) or reason[:24]
         seen.add(name)
-        picks.append({"name": name, "reason": reason[:60]})
+        picks.append({"name": name, "reason": reason})
         if len(picks) >= config.WENXIN_MAX_ITEMS:
             break
     return picks
@@ -244,7 +291,7 @@ def prompt_block(items: list) -> str:
         "# 文心预研结果（程序已先请百度文心针对下方可能刺激个股涨停的新闻给出个股清单，可直接使用）",
         "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容与个股近期市场表现给出“股票名称：关注原因”。",
         "- 这些个股属于允许的数据源：对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
-        "「关注逻辑」直接采用文心给出的关注原因（可精简，不得改变原意）；"
+        "「关注逻辑」直接采用文心给出的关注原因（精简为一句完整短句、不超过24字，不得改变原意，不要写成半句或长篇数据罗列）；"
         "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录留空；不要写「文心关注」等字样。",
         "- 文心只提供个股与关注方向：事件的影响指数（利好/利空）与影响范围仍按新闻原文判断，不得因文心回复把利空当利好。",
         "- 文心未列个股的事件（或未出现在本段的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股。",

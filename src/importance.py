@@ -15,9 +15,11 @@
   B 信源层级  首个信源在早报体系中的位置
   C 版面位置  在权威早报中越靠前越重要
   D 主体层级  宏观/监管、全球龙头、产业政策 > 泛行业 > 单一个股
-  E 市场反应  含指数/商品涨跌或具体幅度
+              （单一个股事件：不给宏观加分、风险类不给龙头加分、扣 8 分、封顶 38 不得为核心）
+  E 市场反应  含指数/商品涨跌或具体幅度；金额按性质计分（理财/闲置资金扣分，≥50 亿投建/中标/收购加分）
   F 产业链宽度 命中 A 股受益环节数量（chain.py）
-  负向信号    网传/传闻、历史回顾、ST、单一个股公告
+  F2 板块映射 事件命中板块梯队（近期有涨停记录的板块）才说明落到可交易方向
+  负向信号    网传/传闻、历史回顾、ST、非催化金额
 
 注意：这里只判断「重要性」，不判断「利好/利空」。方向仍由生成阶段结合
 事件原文判断，二者不要混为一谈。
@@ -54,6 +56,10 @@ GLOBAL_LEADER_TERMS = (
     "英伟达", "NVIDIA", "黄仁勋", "苹果", "微软", "谷歌", "亚马逊", "Meta",
     "特斯拉", "台积电", "三星", "OpenAI", "AMD", "英特尔", "博通", "美光",
     "ASML", "甲骨文", "高通", "软银",
+    # 中国科技/制造龙头：单条消息即可牵动产业链
+    "华为", "阿里", "腾讯", "字节跳动", "字节", "百度", "小米", "宁德时代",
+    "比亚迪", "中芯国际", "长鑫存储", "长江存储", "寒武纪", "中际旭创",
+    "工业富联", "立讯精密", "美的", "格力", "海康威视", "隆基", "京东方",
 )
 
 # 产业政策/行业级事件
@@ -62,7 +68,58 @@ POLICY_TERMS = (
     "国产替代", "招标", "订单", "扩产", "量产", "开工", "投产",
 )
 
-INDUSTRY_TERMS = ("行业", "产业链", "板块", "全行业", "产业", "赛道", "上下游")
+INDUSTRY_TERMS = (
+    "行业", "产业链", "板块", "全行业", "产业", "赛道", "上下游",
+    # 具体产业关键词：事件讲的是某个产业，而不是一只股票
+    "芯片", "半导体", "存储", "晶圆", "硅片", "算力", "PCB", "覆铜板", "光模块",
+    "机器人", "具身智能", "人工智能", "大模型", "数据要素", "网络安全",
+    "创新药", "单抗", "集采", "医疗器械", "新能源", "光伏", "锂电", "储能",
+    "电网", "电力", "航天", "卫星", "商业航天", "可控核聚变", "聚变",
+    "5G", "6G", "光通信", "智能驾驶", "自动驾驶", "汽车",
+    "种业", "稀土", "有色", "化工", "钢铁", "煤炭", "地产", "房地产", "家电",
+)
+
+# 单一个股事件（公司/个人层面的公告、风险、事故、资本运作）：标题命中这些词且不是
+# 宏观/政策主体主导时，事件主体是单一公司，不享受宏观/政策加分。
+SINGLE_EVENT_TERMS = (
+    "实控人", "控股股东", "董事长", "总经理", "高管", "董监高", "董事", "监事",
+    "被立案", "立案", "留置", "被查", "火灾", "事故", "爆炸", "召回",
+    "闲置资金", "理财", "限售股", "解禁", "定增", "非公开发行", "员工持股",
+    "股权激励", "质押", "减持", "增持", "回购", "业绩预告", "业绩快报",
+    "预亏", "预减", "子公司", "停牌", "复牌", "退市风险", "风险警示",
+    "面值", "首次低于", "拟收购", "拟出售", "拟转让", "拟投建", "拟投资",
+    "拟增资", "拟设立", "投建", "投产", "扩产", "中标", "收购", "增资",
+    "控制权",
+)
+
+# 板块梯队里不代表可交易方向的泛化板块名
+_MAPPING_NOISE = {"公告", "其他", "其它", "风险", "超跌", "次新", "新股", "其他概念", "ST", "退市"}
+
+# 宏观/政策主体：标题由它们主导时（如「国资委：加大回购增持力度」）不是单一个股事件
+POLICY_ACTORS = (
+    "国务院", "国常会", "政治局", "央行", "人民银行", "财政部", "证监会", "发改委",
+    "工信部", "商务部", "市场监管总局", "国家标准委", "国家标准", "国资委",
+    "交易所", "上交所", "深交所", "北交所", "公安部", "国家航天局", "能源局",
+    "医保局", "卫健委", "多部门", "六部门", "五部门", "四部门", "三部门",
+    "中办", "国办", "中央", "全国", "国家",
+)
+
+# 单一个股事件中的风险/利空类（龙头也不能靠「全球龙头」加分脱身）
+SINGLE_RISK_TERMS = (
+    "立案", "留置", "被查", "调查", "处罚", "火灾", "事故", "爆炸", "召回",
+    "退市", "面值", "首次低于", "风险警示", "亏损", "预亏", "预减", "下滑",
+    "减持", "质押", "诉讼", "冻结", "终止", "被执行", "ST",
+)
+
+# 有产业意义的资本开支/订单类动词：单一个股事件只有命中这些才保留「产业政策」加分
+CAPEX_TERMS = (
+    "投建", "投资建设", "投产", "扩产", "中标", "订单", "合同", "收购", "增资",
+    "开工", "签署", "签订", "募集", "募资", "采购", "项目", "定增",
+)
+
+# 金额不产生催化的语境（理财/授信/担保/质押）：金额信号反向扣分
+# （仅在单一个股事件里判定：政策文本里的「融资担保」等属于政策工具，不能当非催化金额扣分）
+NON_CATALYST_AMOUNT_TERMS = ("理财", "闲置资金", "委托贷款", "自有资金")
 
 # 单一个股/单一公司事件：重要级别通常低于行业级
 SINGLE_TERMS = (
@@ -71,7 +128,8 @@ SINGLE_TERMS = (
 )
 
 RUMOR_TERMS = ("网传", "传闻", "据悉", "知情人士", "消息人士", "坊间")
-HISTORY_TERMS = ("去年", "上月", "此前", "回顾", "盘点", "历史新高", "自上市以来")
+# 注：「历史新高」是景气/突破的正面信号，不属于旧闻，不能扣分
+HISTORY_TERMS = ("去年", "上月", "此前", "回顾", "盘点", "自上市以来")
 
 MARKET_KEYS = (
     "纳指", "纳斯达克", "标普", "道指", "道琼斯", "费城半导体", "费半",
@@ -79,6 +137,7 @@ MARKET_KEYS = (
 )
 
 _AMOUNT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:亿|万亿)\s*(?:美元|元|港元)")
+_AMOUNT_YI_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(万亿|亿|千万)\s*(?:美元|港元|元|人民币)?")
 _PCT_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
 
 _TITLE_SPLIT = re.compile(
@@ -167,11 +226,61 @@ def _first_pos(strong, weak, text: str) -> int:
     return min(hits) if hits else -1
 
 
-def _score(event: dict, sources: dict) -> tuple:
+def _max_amount_yi(text: str) -> float:
+    """文本中出现的最大金额（折合亿元）；无金额返回 0。"""
+    best = 0.0
+    for m in _AMOUNT_YI_RE.finditer(text or ""):
+        try:
+            v = float(m.group(1))
+        except ValueError:
+            continue
+        unit = m.group(2)
+        yi = v * 10000 if unit == "万亿" else (v if unit == "亿" else v / 10)
+        if yi > best:
+            best = yi
+    return best
+
+
+def is_single_stock_event(title: str) -> bool:
+    """标题是否在讲「单一个股/单一公司」的公告、风险、事故或资本运作（非宏观/政策主体主导）。"""
+    title = (title or "").strip()
+    if not any(k in title for k in SINGLE_EVENT_TERMS):
+        return False
+    for actor in POLICY_ACTORS:
+        pos = title.find(actor)
+        if 0 <= pos <= 6:
+            return False
+    return True
+
+
+def _mapping_hits(blob: str, board_records: list) -> list:
+    """事件文本命中的板块梯队板块名（近期有涨停记录的可交易方向）。"""
+    if not board_records:
+        return []
+    names = set()
+    for r in board_records or []:
+        s = (r.get("sector") or "").strip()
+        if len(s) >= 2 and s not in _MAPPING_NOISE:
+            names.add(s)
+        for part in re.split(r"[+、,，/|]", s):
+            part = part.strip()
+            if len(part) >= 2 and part not in _MAPPING_NOISE:
+                names.add(part)
+    hits = [n for n in names if n in blob]
+    # 去掉被更长命中包含的短名（如「机器人」与「机器人概念」）
+    hits = [h for h in hits if not any(h != o and h in o for o in hits)]
+    return sorted(hits, key=lambda s: (-len(s), s))[:3]
+
+
+def _score(event: dict, sources: dict, board_records: list = None) -> tuple:
     title = (event.get("title") or "").strip()
     detail = (event.get("detail") or "")
     blob = f"{title} {detail}"
     strong, weak = _entity_keys(title)
+    is_single = is_single_stock_event(title)
+    leader = any(k in blob for k in GLOBAL_LEADER_TERMS)
+    is_risk = is_single and any(k in title for k in SINGLE_RISK_TERMS)
+    is_capex = is_single and any(k in title for k in CAPEX_TERMS)
 
     score = 0
     reasons = []
@@ -213,22 +322,28 @@ def _score(event: dict, sources: dict) -> tuple:
                 reasons.append(f"版面靠前(+{add})")
 
     # D. 主体层级：宏观/监管 > 全球龙头 > 产业政策 > 泛行业 > 单一个股
-    if any(k in blob for k in MACRO_TERMS):
+    # 单一个股事件（被立案、被留置、火灾、理财、解禁…）里的「证监会/监管」只是涉事机构，
+    # 不代表宏观政策，不能给宏观加分
+    if (not is_single) and any(k in blob for k in MACRO_TERMS):
         score += 10
         reasons.append("宏观/监管(+10)")
-    if any(k in blob for k in GLOBAL_LEADER_TERMS):
+    # 全球龙头：风险类单股事件（火灾/立案/减持…）不享受龙头加分
+    if leader and not is_risk:
         score += 8
         reasons.append("全球龙头(+8)")
-    if any(k in blob for k in POLICY_TERMS):
+    # 产业政策：单一个股事件只有重大资本开支/订单类才保留
+    if any(k in blob for k in POLICY_TERMS) and (not is_single or is_capex):
         score += 4
         reasons.append("产业政策(+4)")
-    has_industry = any(k in blob for k in INDUSTRY_TERMS)
-    if has_industry:
+    if is_single:
+        if leader and not is_risk:
+            reasons.append("龙头个股(不扣分)")
+        else:
+            score -= 8
+            reasons.append("单一个股(-8)")
+    elif any(k in blob for k in INDUSTRY_TERMS):
         score += 3
         reasons.append("行业级(+3)")
-    elif any(k in blob for k in SINGLE_TERMS):
-        score -= 3
-        reasons.append("单一个股(-3)")
 
     # E. 市场反应：指数/商品涨跌与具体幅度
     if any(k in blob for k in MARKET_KEYS) and re.search(r"[涨跌]", blob):
@@ -237,9 +352,19 @@ def _score(event: dict, sources: dict) -> tuple:
     if _PCT_RE.search(blob):
         score += 2
         reasons.append("含涨跌幅(+2)")
-    if _AMOUNT_RE.search(blob):
-        score += 2
-        reasons.append("含金额(+2)")
+    # 金额按性质与量级计分：理财/授信/担保等非催化金额不加分反扣分；
+    # 投建/中标/收购类金额才加分，≥50 亿再加一档
+    amt = _max_amount_yi(blob)
+    if _AMOUNT_RE.search(blob) or amt:
+        if is_single and any(k in blob for k in NON_CATALYST_AMOUNT_TERMS):
+            score -= 2
+            reasons.append("非催化金额(-2)")
+        elif any(k in blob for k in CAPEX_TERMS):
+            score += 2
+            reasons.append("含金额(+2)")
+            if amt >= 50:
+                score += 2
+                reasons.append("大额≥50亿(+2)")
 
     # F. 产业链宽度：命中的 A 股受益环节越多，影响面越广
     rules = chain.match(blob)
@@ -248,6 +373,12 @@ def _score(event: dict, sources: dict) -> tuple:
         add = min(8, 2 * len(links))
         score += add
         reasons.append(f"产业链{len(links)}环节(+{add})")
+
+    # F2. 市场映射：事件命中板块梯队（近期有涨停记录的可交易板块）才说明落到可交易方向
+    hits = _mapping_hits(blob, board_records)
+    if hits:
+        score += 5
+        reasons.append("板块映射(" + "/".join(hits[:2]) + ")(+5)")
 
     # 负向信号
     if any(k in title for k in RUMOR_TERMS):
@@ -260,6 +391,10 @@ def _score(event: dict, sources: dict) -> tuple:
         score -= 6
         reasons.append("ST(-6)")
 
+    # 单一个股封顶：不得判为「核心」（40 分以上必须成条的头条只留给政策/宏观/行业级）
+    if is_single and not (leader and not is_risk) and score > 38:
+        score = 38
+        reasons.append("单一个股封顶38")
     return score, seen, reasons
 
 
@@ -280,13 +415,13 @@ def level(score: int, rank: int = None) -> str:
     return "一般"
 
 
-def rank(events: list, fetch_result: dict) -> list:
+def rank(events: list, fetch_result: dict, board_records: list = None) -> list:
     """对去重事件打分并降序排列，返回带 importance 字段的新列表。"""
     events = events or []
     sources = _sources(fetch_result or {})
     scored = []
     for i, e in enumerate(events):
-        s, seen, reasons = _score(e, sources)
+        s, seen, reasons = _score(e, sources, board_records)
         item = dict(e)
         item["importance"] = s
         item["importance_reasons"] = reasons

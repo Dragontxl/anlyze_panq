@@ -151,10 +151,16 @@ def main():
     events = dedup.run(fetch_result, date8_val, dedup_dir, prev_trade_date=prev_day)
     _stage("跨源去重", t0)
 
+    # ③ 板块梯队合并（R2 列举 + 合并 + 上传）——提前到打分之前：重要性打分的「板块映射」
+    # 信号需要知道事件是否落到近期有涨停记录的板块
+    t0 = _stage("板块梯队")
+    records = boards.run(date8_val, boards_dir)
+    _stage("板块梯队", t0)
+
     # ②.5 新闻重要性打分：按跨源印证/主体层级/影响范围等信号排序，
     # 生成阶段与头条校验均以此顺序为准（去重模型输出顺序不作为重要性依据）
     t0 = _stage("新闻重要性打分")
-    events = importance.rank(events, fetch_result)
+    events = importance.rank(events, fetch_result, records)
     with open(os.path.join(dedup_dir, "news_dedup.json"), "w", encoding="utf-8") as f:
         json.dump(events, f, ensure_ascii=False, indent=2)
     r2_client.upload_file(
@@ -162,11 +168,6 @@ def main():
         f"{config.PQIAN_PREFIX}dedup/{date8_val}/news_dedup.json",
     )
     _stage("新闻重要性打分", t0)
-
-    # ③ 板块梯队合并（R2 列举 + 合并 + 上传）
-    t0 = _stage("板块梯队")
-    records = boards.run(date8_val, boards_dir)
-    _stage("板块梯队", t0)
 
     # ③.2 百度文心预研：对可能刺激个股涨停的新闻，先让文心给出「股票名称：关注原因」清单，
     # 作为生成纪要的首选个股素材；文心不可用（未登录/失效/超时/风控/未安装）时为空，生成阶段自动沿用原有方法。

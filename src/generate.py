@@ -1557,6 +1557,129 @@ def _policy_item_spans(lines: list) -> list:
     return spans
 
 
+_SINGLE_RISK_LIKE = (
+    "立案", "留置", "被查", "调查", "处罚", "火灾", "事故", "爆炸", "召回",
+    "退市", "面值", "首次低于", "风险警示", "ST", "亏损", "预亏", "预减",
+    "减持", "质押", "解禁", "诉讼", "冻结", "终止", "控制权变更", "被执行",
+)
+
+
+def _split_company_title(title: str) -> tuple:
+    """把「公司名 + 事项」标题拆成 (公司名, 事项)；拆不开时返回 ("", 标题)。"""
+    m = re.match(
+        r"^(.{2,12}?)(?=(?:实控人|控股|股东|董事长|总经理|董事|高管|监事|拟|全资|子公司|"
+        r"发生|收到|因|被|终止|停牌|复牌|申请|披露|发布|签订|签署|中标|关于))",
+        title or "",
+    )
+    if m:
+        company = m.group(1).strip()
+        if 2 <= len(company) <= 6:  # 过长说明把地点/工厂等也吃进了「公司名」，直接用原标题
+            return company, title[m.end():].strip()
+    return "", (title or "").strip()
+
+
+def _demote_low_value_events(text: str) -> tuple:
+    """模型仍把低价值单一个股事件写成「二、」独立条目时，程序把它迁回「三、公司与个股」。
+
+    规则（与提示词一致）：
+      - 单一个股的风险/公告类事件（立案、留置、火灾、解禁、理财、增持、控制权变更…）
+        不得占「二、」条目，迁到「三、」的【日常公告】/【停复牌】/【地雷阵】；
+      - 单公司重大资本开支/中标/收购只有金额 ≥ 50 亿元才保留；同一主题（主题标签相同）
+        只留金额最大的一条，其余迁出；
+      - 龙头公司且非风险类的事件保留。
+    返回 (新文本, 迁出条数, 迁出标题列表)。
+    """
+    lines = text.splitlines()
+    spans = _policy_item_spans(lines)
+    if not spans:
+        return text, 0, []
+    kept_capex = {}   # theme -> (amount, pos_in_kept)
+    cands = []        # (lo, hi, title, theme, keep, risk_like, amount)
+    for lo, hi in spans:
+        m = re.match(r"^\d+[.、]\s*(.+)$", lines[lo].strip())
+        if not m:
+            continue
+        body = m.group(1).strip()
+        if "——" in body:
+            theme, title = body.split("——", 1)
+        else:
+            theme, title = "", body
+        title = title.strip()
+        if not importance.is_single_stock_event(title):
+            continue
+        risk = any(k in title for k in importance.SINGLE_RISK_TERMS)
+        leader = any(k in title for k in importance.GLOBAL_LEADER_TERMS)
+        capex = any(k in title for k in importance.CAPEX_TERMS)
+        amt = importance._max_amount_yi("\n".join(lines[lo:hi]))
+        risk_like = any(k in title for k in _SINGLE_RISK_LIKE)
+        keep = (leader and not risk) or (capex and amt >= 50)
+        cands.append([lo, hi, title, theme, keep, risk_like, amt])
+        if keep and capex:
+            key = theme or title[:4]
+            if key not in kept_capex or amt > kept_capex[key]:
+                kept_capex[key] = amt
+    move = []
+    for c in cands:
+        lo, hi, title, theme = c[0], c[1], c[2], c[3]
+        keep, risk_like, amt = c[4], c[5], c[6]
+        if keep:
+            if any(k in title for k in importance.CAPEX_TERMS):
+                key = theme or title[:4]
+                if kept_capex.get(key, 0) > amt:
+                    keep = False  # 同主题保留金额最大的一条
+        if keep:
+            continue
+        move.append((lo, hi, title, risk_like))
+    if not move:
+        return text, 0, []
+    drop = set()
+    for lo, hi, _, _ in move:
+        drop.update(range(lo, hi))
+    new_lines = [l for i, l in enumerate(lines) if i not in drop]
+    # 二、重新编号
+    sec_lo = next((i for i, l in enumerate(new_lines) if l.strip().startswith("二、")), None)
+    sec_hi = next((i for i, l in enumerate(new_lines) if i > (sec_lo or 0) and re.match(r"^[三四五六七]、", l.strip())), len(new_lines))
+    n = 0
+    if sec_lo is not None:
+        for i in range(sec_lo + 1, sec_hi):
+            m = re.match(r"^(\d+)([.、])(.*)$", new_lines[i])
+            if m and m.group(1).strip():
+                n += 1
+                new_lines[i] = f"{n}{m.group(2)}{m.group(3)}"
+    # 迁入「三、」对应栏目（已出现同一公司则不重复添加）
+    for _, _, title, risk_like in move:
+        if any(k in title for k in ("停牌", "复牌")):
+            cat = "停复牌"
+        elif risk_like:
+            cat = "地雷阵"
+        else:
+            cat = "日常公告"
+        company, what = _split_company_title(title)
+        entry = f"{company}：{what}" if company else title
+        s3_lo = next((i for i, l in enumerate(new_lines) if l.strip().startswith("三、")), None)
+        if s3_lo is None:
+            continue
+        s3_hi = next((i for i, l in enumerate(new_lines) if i > s3_lo and re.match(r"^[四五六七]、", l.strip())), len(new_lines))
+        seg = "\n".join(new_lines[s3_lo:s3_hi])
+        if company and company in seg:
+            continue
+        hdr = f"【{cat}】"
+        hpos = next((i for i in range(s3_lo, s3_hi) if new_lines[i].strip().startswith(hdr)), None)
+        if hpos is None:
+            ins = s3_hi
+            while ins > s3_lo and not new_lines[ins - 1].strip():
+                ins -= 1
+            new_lines.insert(ins, entry)
+        else:
+            j = hpos + 1
+            while j < s3_hi and new_lines[j].strip() and not new_lines[j].strip().startswith("【"):
+                j += 1
+            new_lines.insert(j, entry)
+    out = "\n".join(new_lines)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out, len(move), [m[2] for m in move]
+
+
 _MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 
 
@@ -1604,6 +1727,135 @@ def _normalize_markdown_tables(text: str) -> tuple:
         else:
             out.extend(block)
     return "\n".join(out), converted
+
+
+def _fix_malformed_table_rows(text: str) -> tuple:
+    """规范「二、」个股表里缺制表符的畸形行（如「生益科技 本次扩产主体，…」）。
+
+    模型偶尔把一行写成「股票名 空白 内容」而没有 \t，下游的关联标的/方向对齐都把它当非表格行跳过。
+    这里补成 name\t\t内容 三列，交给后续对齐逻辑按真实数据重建。返回 (文本, 修复行数)。
+    """
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("二、")), None)
+    if lo is None:
+        return text, 0
+    hi = next((i for i, l in enumerate(lines) if i > lo and re.match(r"^[三四五六七]、", l.strip())), len(lines))
+    in_tbl, fixed = False, 0
+    for i in range(lo, hi):
+        s = lines[i].strip()
+        if "\t" in lines[i]:
+            if s.startswith("股票名称") or s.startswith("股票"):
+                in_tbl = True
+            continue
+        if not s:
+            in_tbl = False
+            continue
+        if not in_tbl:
+            continue
+        if s.startswith(("（", "(", "⚠", "**", "关联标的", "注", "说明", "——")):
+            continue
+        m = re.match(r"^([^\s\t]{2,10})\s+(\S.*)$", s)
+        if not m:
+            continue
+        name = m.group(1)
+        # 股票名不应含逗号/句号等标点
+        if re.search(r"[，。；、：:,.!?！？]", name):
+            continue
+        lines[i] = f"{name}\t\t{m.group(2).strip()}"
+        fixed += 1
+    if not fixed:
+        return text, 0
+    return "\n".join(lines), fixed
+
+
+_PLACEHOLDER_ROW_KWS = ("涨停梯队", "映射", "暂无对应", "无对应", "无直接", "无单一", "覆盖", "本条为", "本条利好")
+
+
+def _is_placeholder_row(line: str) -> bool:
+    """个股表里的占位说明行（「（本条为…无单一涨停梯队映射）」之类），不是真实个股行。"""
+    s = line.strip()
+    if not s or "\t" in s:
+        return False
+    if s.startswith(("⚠", "**", "关联标的", "#")):
+        return False
+    if s.startswith(("（", "(")):
+        return True
+    return any(k in s for k in _PLACEHOLDER_ROW_KWS) and len(s) > 12
+
+
+def _drop_market_wide_tables(text: str) -> tuple:
+    """删除「大盘整体」事件或无任何真实个股行的占位个股表。
+
+    两种情况不需要显示「股票名称	近期表现	关注逻辑」表头及其下方内容：
+      1. 本条影响范围含「大盘整体」（制度性/宏观安排，不映射到单一梯队）；
+      2. 表内没有任何真实个股行，只有「（本条为…无单一涨停梯队映射）」这类占位说明。
+    返回 (新文本, 删除的表格数)。
+    """
+    lines = text.splitlines()
+    lo = next((i for i, l in enumerate(lines) if l.strip().startswith("二、")), None)
+    if lo is None:
+        return text, 0
+    hi = next((i for i, l in enumerate(lines) if i > lo and re.match(r"^[三四五六七]、", l.strip())), len(lines))
+    drop = set()
+    dropped = 0
+    i = lo
+    scope = ""
+    while i < hi:
+        s = lines[i].strip()
+        if re.match(r"^\d+[.、]", s):
+            scope = ""
+        if "影响范围" in s:
+            scope = s
+        if "\t" in lines[i] and s.startswith("股票名称"):
+            j = i + 1
+            while j < hi and lines[j].strip() and not lines[j].strip().startswith(("⚠", "**", "关联标的", "股票名称")):
+                if re.match(r"^\d+[.、]", lines[j].strip()):
+                    break
+                j += 1
+            body = lines[i + 1:j]
+            real_rows = [b for b in body if "\t" in b]
+            placeholder_only = (not real_rows) and any(_is_placeholder_row(b) for b in body)
+            market_wide = "大盘整体" in scope
+            if market_wide or placeholder_only:
+                drop.update(range(i, j))
+                dropped += 1
+            i = j
+            continue
+        i += 1
+    if not dropped:
+        return text, 0
+    out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    return re.sub(r"\n{3,}", "\n\n", out), dropped
+
+
+def _tidy_logic_columns(text: str) -> tuple:
+    """把个股表「关注逻辑/风险敞口/替代逻辑」列整理成一句完整短句（去半句、过长裁到分句边界）。"""
+    lines = text.splitlines()
+    in_tbl, col, fixed = False, 2, 0
+    for idx, line in enumerate(lines):
+        if "\t" not in line:
+            in_tbl = False
+            continue
+        cols = line.split("\t")
+        if cols[0].strip() in ("股票名称", "股票", "公司名称"):
+            in_tbl = True
+            col = next(
+                (k for k, c in enumerate(cols) if any(c.strip().endswith(suf) for suf in _TABLE_LOGIC_SUFFIX)),
+                len(cols) - 1,
+            )
+            continue
+        if not in_tbl or len(cols) <= col:
+            continue
+        old = cols[col].strip()
+        new = wenxin.tidy_reason(old, limit=30)
+        if new and new != old:
+            cols[col] = new
+            lines[idx] = "\t".join(cols)
+            fixed += 1
+    if not fixed:
+        return text, 0
+    return "\n".join(lines), fixed
+
 
 
 def _tables_in(lines: list, lo: int, hi: int) -> list:
@@ -2652,6 +2904,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 重要性前 3 条必须各自单独成条，并按分数从高到低排列，分数最高者为【事件1】；所有「核心」级别事件一条都不能漏。
 - 不得因「A 股没有直接标的」而把全球级/宏观级事件降为中性或并入其它条目；也不得把低分的单一个股公告排在高分事件之前。
 - 打分只决定排序与是否必须成条，不决定利好/利空方向；方向仍按事件原文判断。
+- 「二、重大产业与政策」只收：宏观/监管政策、产业政策与行业标准、国际市场与全球龙头、行业级供需/技术/事件，以及金额特别重大（≥50 亿元）或龙头公司的资本开支/中标/并购。条目宁缺毋滥，不要为凑数把单只个股的小事写进来。
+- 以下单一个股事件（非行业龙头）不得在「二、」单独成条，一律写到「三、公司与个股」对应栏目（日常公告 / 停复牌 / 地雷阵），且已在「三、」出现过的同一公司不要重复：实控人/董监高/股东层面的立案、留置、被查、减持、质押、解禁、回购、增减持、控制权变更；公司自身的火灾/事故/召回、业绩预告/亏损、理财/闲置资金、诉讼、退市或面值风险；子公司普通投资或定增（金额 < 50 亿元且非行业龙头）。
+- 同一主题的多家公司个股公告（扩产/定增/解禁等）最多保留 1 条，选金额最大或行业龙头者。
+- 与 A 股无关的海外社会新闻、军事事故/冲突花边、个股八卦不得在「二、」单独成条。
+- 「重要」事件优先选入计分依据里含「板块映射」（命中近期有涨停记录的板块）或「产业链」的；无映射、又只是单只个股风险的，优先级排在有映射的行业事件之后。
 
 # 事件拆分与排序（强制，优先级仅次于标题日期）
 - 一条主题只讲一个事件：严禁把两个及以上互不相关的独立事件合并到同一条目里凑板块，也不得为凑「板块」把主事件写成同条正文里的一个分句。
@@ -2811,6 +3068,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     if md_tables:
         print(f"[GEN] 已将 {md_tables} 处 Markdown 管道表规范为 TSV 表格", flush=True)
 
+    # 个股表缺制表符的畸形行（「股票名 内容」）补成三列，交给后续对齐逻辑重建
+    text, malformed_rows = _fix_malformed_table_rows(text)
+    if malformed_rows:
+        print(f"[GEN] 已规范个股表畸形行 {malformed_rows} 行", flush=True)
+
     # 占位符泄漏清理：删除含 <......> 占位符的行（模板占位未被替换时）
     text, dropped = _drop_placeholder_lines(text)
     if dropped:
@@ -2835,6 +3097,17 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
             # 补录可能在二段末尾留下多余空行，统一收敛
             text = re.sub(r"\n{3,}", "\n\n", text)
 
+    # 低价值单一个股事件兜底：模型仍把立案/留置/火灾/解禁/理财等写成「二、」独立条目时，
+    # 由程序迁回「三、公司与个股」对应栏目并重排「二、」编号
+    text, demoted, demoted_titles = _demote_low_value_events(text)
+    if demoted:
+        print(
+            f"[GEN] 低价值单一个股事件已从「二、」迁回「三、」: {demoted} 条（"
+            + "；".join(t[:18] for t in demoted_titles[:4])
+            + "）",
+            flush=True,
+        )
+
     # 异动公告联动校验：被异动公告证伪的题材关联标的降级为风险提示
     text, downgraded = _apply_abnormal_downgrade(text, abnormal_denials)
 
@@ -2858,11 +3131,21 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)
 
+    # 影响范围含「大盘整体」或表内只有占位说明（无真实个股行）的个股表整表删除
+    text, dropped_tables = _drop_market_wide_tables(text)
+    if dropped_tables:
+        print(f"[GEN] 已删除大盘整体/无个股占位表 {dropped_tables} 张", flush=True)
+
     # 清空「近期表现」列里的「文心关注」（无梯队记录留空）
     text, _ = _clear_wenxin_perf(text)
 
     # 兜底同步：关联标的必须与下方个股表同源同序
     text, synced = _sync_related_with_tables(text)
+
+    # 个股表「关注逻辑/风险敞口/替代逻辑」列收敛为一句完整短句（去掉半句与冗长罗列）
+    text, tidied_logic = _tidy_logic_columns(text)
+    if tidied_logic:
+        print(f"[GEN] 已精简个股表关注逻辑 {tidied_logic} 处", flush=True)
 
     # 统一「策略见解」标题并清除投资建议类措辞
     text, _ = _sanitize_advice_words(text)
