@@ -1,14 +1,15 @@
-"""百度文心预研：对「可能刺激个股涨停」的盘前新闻，先让文心给出个股清单，供生成阶段的大模型使用。
+"""百度文心预研：对「重大产业与政策」候选新闻逐条请文心判断「影响大盘」还是「刺激个股」，
+刺激个股的再让文心给出个股清单，供生成阶段的大模型使用。
 
 链路（main.py 在板块梯队合并之后、生成纪要之前调用 enrich()）：
-  1. select_events() 用可复核规则排除「只利好大盘 / 泛泛板块」的新闻与利空新闻，按重要性顺序挑出可能刺激个股涨停的事件；
-  2. build_question() 为每条事件构造与 chatbaidu 项目一致的格式约束提示词（只输出“股票名称：关注原因”、最多 N 条、总字数不超过 M 字）；
+  1. select_events() 按重要性顺序挑出「重大产业与政策」候选事件（只跳过整页早报汇总与海外行情回顾）；
+  2. build_question() 为每条事件构造提问：要求文心先判断「影响大盘」（按大盘整体模板，不列个股）或「刺激个股」（再输出“股票名称：关注原因”、最多 N 条、总字数不超过 M 字）；
   3. 通过 node 子进程调用 chatbaidu 项目的 src/bridge.js（Playwright 驱动文心网页版）：
      - 本机：复用持久化登录态目录（chatbaidu/data/baidu-profile，npm run login 生成）；
      - 流水线：用 WENXIN_COOKIES_FILE 指向的 Cookie JSON（GitHub Secret WENXIN_COOKIES_JSON 写出），注入全新浏览器上下文；
-  4. parse_picks() 把文心回复解析成 picks 写入报告（落盘 pqian/wenxin/<date8>_wenxin.json，由 main.py 上传 R2）。
+  4. parse_verdict()/parse_picks() 把文心回复解析成 verdict（market/stocks）、note、picks 写入报告（落盘 pqian/wenxin/<date8>_wenxin.json，由 main.py 上传 R2）。
 
-任何一步失败（未找到 chatbaidu / node / 登录态、登录失效、游客登录墙、超时、风控无有效回答）都只记录原因并返回空 picks；
+任何一步失败（未找到 chatbaidu / node / 登录态、登录失效、游客登录墙、超时、风控无有效回答）都只记录原因并返回空结果；
 generate.run() 拿不到文心结果时自然沿用 panq 原有方法（板块梯队 + 异动原因库 + 产业链映射），即备用方案。
 """
 import json
@@ -75,15 +76,14 @@ def sector_names(board_records: list) -> set:
 
 def select_events(events: list, board_records: list = None, limit: int = None,
                   skipped: list = None) -> list:
-    """挑选「需要文心先给个股清单」的事件（按传入的重要性顺序）。
+    """挑选要交给文心判断的事件（按传入的重要性顺序取前 limit 条，即「重大产业与政策」候选）。
 
-    排除（写入 skipped，便于日志核对）：
-      - 含负面词的利空/风险事件（交回 panq 原有方法做承压/受益映射）；
-      - 宏观/大盘级（命中 importance.MACRO_TERMS 且无具体主线）→ 只利好大盘，不列个股；
-      - 泛板块级（命中 importance.INDUSTRY_TERMS 且无具体主线）→ 泛泛板块利好，不列个股；
-      - 单一个股公告（标题命中 importance.SINGLE_TERMS 且无具体主线）；
-      - 无具体受益主线（既无产业链映射、无板块梯队候选，也无全球龙头）。
-    具体主线 = 命中 chain 规则 / 板块梯队板块名 / 全球龙头。
+    不再按规则预先排除利空/宏观/泛板块/无主线新闻：筛选出的每条候选新闻都发给文心，
+    由文心判断属于「影响大盘」（按大盘整体模板，不列个股）还是「刺激个股」（再给出个股清单）。
+    只跳过两类不会进入「二、」的事件（写入 skipped，便于日志核对）：
+      - 整页早报/要闻汇总（不是单一事件）；
+      - 海外整体行情回顾（只在「四、国际市场与商品」体现）。
+    tags 仅用于日志（命中的产业链/板块/全球龙头信号，不代表预先判定为刺激个股）。
     返回 [{"idx": 事件序号(1起), "event": 事件, "title", "tags": [命中信号]}]。
     """
     limit = config.WENXIN_MAX_EVENTS if limit is None else limit
@@ -106,14 +106,6 @@ def select_events(events: list, board_records: list = None, limit: int = None,
         detail = (e.get("detail") or e.get("summary") or "")
         blob = f"{title} {detail}"
 
-        neg = next((w for w in NEGATIVE_WORDS if w in title), None) or next(
-            (w for w in NEGATIVE_WORDS if w in detail[:120]), None
-        )
-        if neg:
-            if skipped is not None:
-                skipped.append({"idx": idx, "title": title, "reason": f"含负面词「{neg}」"})
-            continue
-
         tags = []
         rules = chain.match(blob)
         if rules:
@@ -123,22 +115,6 @@ def select_events(events: list, board_records: list = None, limit: int = None,
             tags.append("板块:" + "/".join(hit_sectors[:2]))
         if any(k in blob for k in importance.GLOBAL_LEADER_TERMS):
             tags.append("全球龙头")
-
-        if not tags:
-            macro = next((k for k in importance.MACRO_TERMS if k in blob), None)
-            industry = next((k for k in importance.INDUSTRY_TERMS if k in blob), None)
-            single = next((k for k in importance.SINGLE_TERMS if k in title), None)
-            if macro:
-                why = f"宏观/大盘级（{macro}）"
-            elif industry:
-                why = f"泛板块级（{industry}）"
-            elif single:
-                why = f"单一个股公告（{single}）"
-            else:
-                why = "无具体受益主线"
-            if skipped is not None:
-                skipped.append({"idx": idx, "title": title, "reason": why})
-            continue
 
         picked.append({"idx": idx, "event": e, "title": title, "tags": tags})
         if len(picked) >= limit:
@@ -193,13 +169,15 @@ def build_question(event: dict, board_records: list = None) -> str:
     # 不再把「该主题近几日涨停/异动个股」的参考名单塞进提问：名单等于提前给了候选股，
     # 会引导文心只从名单里挑，因此提问只保留新闻标题+正文，让文心自行判断。
     tail = (
-        "这是一条盘前新闻，请结合新闻内容分析可能刺激今天哪些股票涨停。"
-        "请给出股票名称和简要的关注原因。回复必须严格遵守以下格式："
-        f"只输出股票条目，每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；"
+        "这是一条盘前新闻，请判断它对今天A股的影响属于哪一类，并严格按以下两类格式之一回复，"
+        "不要输出这两类以外的任何文字（不要开场白、标题、编号、表格、总结、风险提示或免责声明）：\n"
+        "第一类：如果这条新闻只影响大盘整体（如宏观政策、制度安排、普涨普跌），或只是泛泛的板块情绪、"
+        "难以对应到具体受益个股，第一行写“影响大盘”，第二行用一句话（不超过30字）说明理由。\n"
+        "第二类：如果这条新闻可能刺激具体个股今天上涨或涨停（包括监管收紧、利空类新闻里受益的替代/安全等方向），"
+        f"第一行写“刺激个股”，第二行起每行一条，写成“股票名称：关注原因”；最多{config.WENXIN_MAX_ITEMS}条；"
         "每条关注原因必须是一句完整短句（不超过20字），只写该股与新闻的题材/业务关联，"
         "不要写连板天数、涨停、涨跌幅、主力资金等行情数据（这些由系统按真实行情填写）；"
-        f"全文（含标点）不超过{config.WENXIN_MAX_CHARS}字；不要输出开场白、标题、编号、表格、总结、风险提示或免责声明，"
-        "不要输出条目以外的任何文字。"
+        f"全文（含标点）不超过{config.WENXIN_MAX_CHARS}字。"
     )
     return body + tail
 
@@ -325,6 +303,46 @@ def tidy_reason(reason: str, limit: int = 24) -> str:
     return s
 
 
+_VERDICT_MARKET_RE = re.compile(r"(只?影响大盘|仅影响大盘|大盘整体|利好大盘|利空大盘)")
+_VERDICT_STOCKS_RE = re.compile(r"(刺激个股|影响个股|利好个股|个股)")
+
+
+def parse_verdict(answer: str) -> tuple:
+    """解析文心回复第一行的判断：返回 (verdict, note)。
+
+    verdict ∈ {"market"（影响大盘）, "stocks"（刺激个股）, ""（首行未按格式写判断）}；
+    note 为文心给的一句话理由（影响大盘时）或首行冒号后的补充（可能为空）。
+    兼容「影响大盘」单独一行 + 下一行理由，以及「影响大盘：理由」同一行两种写法。
+    """
+    lines = [re.sub(r"\s+", " ", l).strip().strip("*`# ") for l in str(answer or "").splitlines()]
+    lines = [l for l in lines if l]
+    if not lines:
+        return "", ""
+    first = lines[0]
+    m = re.match(r"^([^：:，,。；;]{1,12})[：:]\s*(.*)$", first)
+    if m:
+        key, tail = m.group(1).strip(), m.group(2).strip()
+    else:
+        key, tail = first, ""
+    if _VERDICT_MARKET_RE.search(key):
+        note = tail
+        if not note and len(lines) > 1:
+            nxt = lines[1]
+            # 下一行是「股票名称：关注原因」条目或又一条判断时，不当理由
+            if not re.match(r"^[^：:，,。；;]{2,12}[：:]", nxt) and not _VERDICT_STOCKS_RE.search(nxt[:8]):
+                note = nxt
+        return "market", tidy_reason(note, limit=40)
+    if _VERDICT_STOCKS_RE.search(key):
+        return "stocks", tidy_reason(tail, limit=40) if tail else ""
+    # 首行无冒号：开头直接是判断词（如「影响大盘，政策托底提振信心」）
+    for pat, verdict in ((_VERDICT_MARKET_RE, "market"), (_VERDICT_STOCKS_RE, "stocks")):
+        mm = pat.search(first[:14])
+        if mm:
+            rest = first[mm.end():].strip("：:，,。 ")
+            return verdict, tidy_reason(rest, limit=40) if verdict == "market" else ""
+    return "", ""
+
+
 def parse_picks(answer: str) -> list:
     """解析文心回复里的「股票名称：关注原因」条目，返回 [{"name","reason"}]（去重、剔除元信息行/ST、按上限截断）。"""
     picks, seen = [], set()
@@ -342,6 +360,9 @@ def parse_picks(answer: str) -> list:
             continue
         # 不是个股的泛称（如“英伟达概念股”“半导体板块”“AI算力方向”）不是股票名称
         if re.search(r"(概念|板块|题材|产业链|方向|指数|ETF|基金)", name):
+            continue
+        # 判断行（「刺激个股」「影响大盘」）不是股票名称
+        if re.search(r"(刺激个股|影响大盘)", name):
             continue
         if not reason or name in seen:
             continue
@@ -371,20 +392,26 @@ def prompt_block(items: list) -> str:
     if not items:
         return ""
     lines = [
-        "# 文心预研结果（程序已先请百度文心针对下方可能刺激个股涨停的新闻给出个股清单，可直接使用）",
-        "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容给出“股票名称：关注原因”。",
-        "- 这些个股属于允许的数据源：对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
+        "# 文心预研结果（程序已把下方「重大产业与政策」候选新闻逐条发给百度文心，由文心先判断是「影响大盘」还是「刺激个股」；刺激个股的再由文心给出个股清单）",
+        "- 每条对应「去重新闻」中同编号的事件；文心已结合新闻内容给出判断。",
+        "- 文心判断为「影响大盘」的事件：必须按大盘整体模板写——影响范围写「大盘整体」，正文用一两句说明政策/事件对市场或板块的整体影响，不列个股、不输出个股表（程序也会删除该条下的个股表）。",
+        "- 文心判断为「刺激个股」的事件：这些个股属于允许的数据源，对应事件的个股表必须优先列入（按给出的顺序，表格最多取前 8 只），"
         "「关注逻辑」直接采用文心给出的关注原因（精简为一句完整短句、不超过24字，不得改变原意，不要写成半句或长篇数据罗列；"
         "不得写入连板天数/涨停/涨跌幅/主力资金等行情数据，近期表现只以「近期表现」列的真实板块梯队数据为准）；"
         "「近期表现」列仍按板块梯队数据填写（X天X板（M/D）），无记录留空；不要写「文心关注」等字样。",
-        "- 文心只提供个股与关注方向：事件的影响指数（利好/利空）与影响范围仍按新闻原文判断，不得因文心回复把利空当利好。",
-        "- 文心未列个股的事件（或未出现在本段的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股。",
+        "- 文心只提供判断与个股：事件的影响指数（利好/利空）与利好/利空方向仍按新闻原文判断，不得因文心回复把利空当利好。",
+        "- 文心未覆盖的事件（未出现在本段或本段未给判断的新闻），仍按原有规则从板块梯队/异动原因库/产业链映射中选取个股（或按大盘整体处理）。",
     ]
     for it in items:
         lines.append("")
         lines.append(f"【事件{it['idx']}】{it.get('title', '')}")
-        lines.append("文心回复：")
-        lines.extend(f"{p['name']}：{p['reason']}" for p in it.get("picks") or [])
+        if it.get("verdict") == "market":
+            note = (it.get("note") or "").strip()
+            lines.append("文心判断：影响大盘" + (f"（{note}）" if note else "") + " → 按大盘整体模板，不列个股")
+        else:
+            lines.append("文心判断：刺激个股")
+            lines.append("文心回复：")
+            lines.extend(f"{p['name']}：{p['reason']}" for p in it.get("picks") or [])
     return "\n".join(lines) + "\n\n"
 
 
@@ -417,7 +444,7 @@ def enrich(events: list, board_records: list = None, date8: str = "",
         brief = "；".join(f"{s['idx']}.{s['title'][:18]}（{s['reason']}）" for s in report["skipped"][:5])
         log(f"[WENXIN] 不询问文心的事件 {len(report['skipped'])} 条：{brief}{'…' if len(report['skipped']) > 5 else ''}")
     if not picked:
-        log("[WENXIN] 当日没有「可能刺激个股涨停」的新闻需要文心预研，使用 panq 原有方法")
+        log("[WENXIN] 当日没有需要文心判断的候选新闻，使用 panq 原有方法")
         return finish("no_events", "无可询问事件")
 
     base = resolve_chatbaidu_dir()
@@ -435,7 +462,7 @@ def enrich(events: list, board_records: list = None, date8: str = "",
         q = build_question(p["event"], board_records)
         p["question"] = q
         questions.append({"id": p["idx"], "question": q})
-        log(f"[WENXIN] 事件{p['idx']}「{p['title'][:36]}」→ 请文心给个股清单（{','.join(p['tags'])}）")
+        log(f"[WENXIN] 事件{p['idx']}「{p['title'][:36]}」→ 请文心判断影响大盘还是刺激个股（{','.join(p['tags']) or '无预设信号'}）")
     log(
         f"[WENXIN] 调用文心：{len(questions)} 条问题，单条超时 {config.WENXIN_ANSWER_TIMEOUT_MS}ms，"
         f"总超时 {config.WENXIN_TOTAL_TIMEOUT_SEC:.0f}s"
@@ -483,7 +510,7 @@ def enrich(events: list, board_records: list = None, date8: str = "",
     if resp is None:
         report["events"] = [
             {"idx": p["idx"], "title": p["title"], "tags": p["tags"], "question": p["question"],
-             "status": "failed", "answer": "", "picks": [], "error": err}
+             "status": "failed", "answer": "", "picks": [], "verdict": "", "note": "", "error": err}
             for p in picked
         ]
         log(f"[WENXIN] 文心不可用（{err}）→ 回退 panq 原有方法")
@@ -498,28 +525,51 @@ def enrich(events: list, board_records: list = None, date8: str = "",
         item = {
             "idx": p["idx"], "title": p["title"], "tags": p["tags"], "question": p["question"],
             "status": r.get("status") or "failed", "answer": "", "picks": [],
+            "verdict": "", "note": "",
             "error": r.get("error") or "", "via": r.get("via") or "",
             "durationMs": r.get("durationMs") or 0, "rules": r.get("rules") or [],
         }
         if item["status"] == "ok":
             item["answer"] = r.get("answer") or ""
-            item["picks"] = parse_picks(item["answer"])
-            if not item["picks"]:
-                item["status"] = "unparsed"
-                item["error"] = "回复中没有“股票名称：关注原因”格式的条目"
+            verdict, note = parse_verdict(item["answer"])
+            if verdict == "market":
+                # 文心判断只影响大盘：按大盘整体模板，不列个股
+                item["verdict"] = "market"
+                item["note"] = note
+                item["picks"] = []
+            else:
+                picks = parse_picks(item["answer"])
+                item["verdict"] = "stocks" if (verdict == "stocks" or picks) else ""
+                item["note"] = note if verdict == "stocks" else ""
+                item["picks"] = picks
+                if not picks:
+                    item["status"] = "unparsed"
+                    item["error"] = "回复中没有“影响大盘”或“刺激个股”格式的条目"
         report["events"].append(item)
 
-    ok_items = [e for e in report["events"] if e["status"] == "ok" and e["picks"]]
+    ok_items = [
+        e for e in report["events"]
+        if e["status"] == "ok" and (e.get("verdict") == "market" or e.get("picks"))
+    ]
     for e in report["events"]:
-        if e["status"] == "ok":
-            log(f"[WENXIN] 事件{e['idx']} 文心给出 {len(e['picks'])} 只："
+        if e["status"] == "ok" and e.get("verdict") == "market":
+            log(
+                f"[WENXIN] 事件{e['idx']} 文心判断：影响大盘（{e.get('note') or '未给理由'}）"
+                "→ 按大盘整体模板，不列个股"
+            )
+        elif e["status"] == "ok":
+            log(f"[WENXIN] 事件{e['idx']} 文心判断：刺激个股，给出 {len(e['picks'])} 只："
                 + "、".join(p["name"] for p in e["picks"]))
         else:
             log(f"[WENXIN][WARN] 事件{e['idx']} 未取得结果（{e['status']}：{e['error'][:80]}）")
 
     if ok_items:
+        n_market = sum(1 for e in ok_items if e.get("verdict") == "market")
         total = sum(len(e["picks"]) for e in ok_items)
-        log(f"[WENXIN] 文心预研可用：{len(ok_items)}/{len(report['events'])} 条事件，共 {total} 只个股，将优先供生成模型使用")
+        log(
+            f"[WENXIN] 文心预研可用：{len(ok_items)}/{len(report['events'])} 条事件"
+            f"（影响大盘 {n_market} 条、刺激个股 {len(ok_items) - n_market} 条共 {total} 只个股），将供生成模型使用"
+        )
         return finish("ok", "")
     fatal = resp.get("fatal") or ""
     error = resp.get("error") or "文心未返回可用个股清单"

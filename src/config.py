@@ -91,8 +91,9 @@ WECOM_WEBHOOK_URL = _env("WECOM_WEBHOOK_URL")
 WENXIN_ENABLED = _env("WENXIN_ENABLED", "1").lower() not in ("0", "false", "no", "off")
 # chatbaidu 项目目录：留空时自动查找 仓库同级/上级目录 下的 chatbaidu（含 src/bridge.js）
 CHATBAIDU_DIR = _env("CHATBAIDU_DIR")
-# 单日最多让文心预研几条新闻（按重要性从高到低取；每条约 20-60 秒）
-WENXIN_MAX_EVENTS = int(_env("WENXIN_MAX_EVENTS", "5"))
+# 单日最多让文心判断/预研几条新闻（按重要性从高到低取，取「重大产业与政策」候选；
+# 每条让文心先判断「影响大盘」还是「刺激个股」，刺激个股的再列出个股清单；每条约 10-60 秒）
+WENXIN_MAX_EVENTS = int(_env("WENXIN_MAX_EVENTS", "10"))
 # 发给文心的格式约束：最多 N 条、全文（含标点）不超过 M 字
 WENXIN_MAX_ITEMS = int(_env("WENXIN_MAX_ITEMS", "10"))
 WENXIN_MAX_CHARS = int(_env("WENXIN_MAX_CHARS", "300"))

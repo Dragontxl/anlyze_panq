@@ -1242,9 +1242,11 @@ def _grounding_universe(yd_rows: list, board_records: list) -> dict:
 
 def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
                   yd_rows: list = None, board_records: list = None) -> list:
-    """把 wenxin.enrich() 的报告整理成「事件 → 文心个股清单」。
+    """把 wenxin.enrich() 的报告整理成「事件 → 文心判断与个股清单」。
 
-    每项 {"idx", "title", "chunks", "picks": [{"name","reason"}]}；过滤 ST 与异动公告证伪的个股。
+    每项 {"idx", "title", "chunks", "verdict": "market"|"stocks", "note", "picks": [{"name","reason"}]}；
+    文心判断为「影响大盘」的事件保留条目（verdict=market、picks 为空），供提示词按大盘整体模板写；
+    判断为「刺激个股」的过滤 ST 与异动公告证伪的个股。
     相关性把关（有异动原因库/板块梯队数据且能取到源事件时）：
     1) 文心个股必须出现在 panq 的个股库（异动原因库 ∪ 板块梯队）里——不在库里的外推个股（如与
        「以旧换新」无基本面关联的半导体龙头）剔除；
@@ -1260,6 +1262,14 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
             continue
         title = (e.get("title") or "").strip()
         if not title or _is_source_title(title):
+            continue
+        chunks = _title_chunks(title)
+        if e.get("verdict") == "market":
+            note = re.sub(r"\s+", " ", e.get("note") or "").strip()
+            items.append({
+                "idx": e.get("idx"), "title": title, "chunks": chunks,
+                "verdict": "market", "note": note, "picks": [],
+            })
             continue
         src_n = None
         if ground:
@@ -1292,8 +1302,8 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
         if not picks:
             continue
         items.append({
-            "idx": e.get("idx"), "title": title, "chunks": _title_chunks(title),
-            "picks": picks[:config.WENXIN_MAX_ITEMS],
+            "idx": e.get("idx"), "title": title, "chunks": chunks,
+            "verdict": "stocks", "note": "", "picks": picks[:config.WENXIN_MAX_ITEMS],
         })
     if dropped_unknown or dropped_unrelated:
         print(
@@ -1331,6 +1341,25 @@ def _wenxin_for_blob(theme_blob: str, wenxin_items: list) -> list:
                 seen.add(key)
                 out.append(p)
     return out
+
+
+def _wenxin_best_item(theme_blob: str, items: list):
+    """在文心条目中找与条目主题文本最匹配的一条（命中规则同 _wenxin_for_blob），无匹配返回 None。"""
+    if not items or not theme_blob:
+        return None
+    tn = _norm_match_text(theme_blob)
+    best = None
+    for order, it in enumerate(items):
+        chunks = [_norm_match_text(c) for c in it.get("chunks") or []]
+        strong = [c for c in chunks if len(c) >= 3 and c in tn]
+        weak = {c for c in chunks if len(c) == 2 and c in tn}
+        if not strong and len(weak) < 2:
+            continue
+        score = sum(len(c) for c in strong) * 10 + len(weak) * 3
+        key = (score, -order)
+        if best is None or key > best[0]:
+            best = (key, it)
+    return best[1] if best else None
 
 
 def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
@@ -1876,6 +1905,49 @@ def _is_placeholder_row(line: str) -> bool:
     if s.startswith(("（", "(")):
         return True
     return any(k in s for k in _PLACEHOLDER_ROW_KWS) and len(s) > 12
+
+
+def _apply_wenxin_market_verdict(text: str, wenxin_items: list) -> tuple:
+    """文心判断为「影响大盘」的事件：强制按大盘整体模板输出。
+
+    模型仍写成「特定板块」并给个股表时：影响范围改为「大盘整体」，删除该条下的个股表
+    （股票名称为表头的 TSV 块）与「关联标的」行。返回 (新文本, 修正条数, 修正标题列表)。
+    """
+    market_items = [it for it in (wenxin_items or []) if it.get("verdict") == "market"]
+    if not market_items:
+        return text, 0, []
+    lines = text.splitlines()
+    spans = _policy_item_spans(lines)
+    if not spans:
+        return text, 0, []
+    drop, fixed, titles = set(), 0, []
+    for lo, hi in spans:
+        theme_blob, _ = _event_blobs(lines, lo, hi)
+        hit = _wenxin_best_item(theme_blob, market_items)
+        if hit is None:
+            continue
+        changed = False
+        for k in range(lo, hi):
+            s = lines[k].strip()
+            if "影响范围" in s and re.search(r"影响范围[：:]\s*\**\s*(?!大盘整体)[^|*\n]+", s):
+                lines[k] = re.sub(r"(影响范围[：:]\s*\**\s*)[^|*\n]+", r"\1大盘整体", lines[k])
+                changed = True
+            elif s.startswith("关联标的"):
+                drop.add(k)
+                changed = True
+        for ts, te in reversed(_tables_in(lines, lo, hi)):
+            header = [c.strip() for c in lines[ts].split("\t")]
+            if len(header) >= 3 and header[0].startswith("股票名称"):
+                drop.update(range(ts, te))
+                changed = True
+        if changed:
+            fixed += 1
+            titles.append(re.sub(r"^\d+[.、]\s*", "", lines[lo].strip())[:28])
+    if not fixed:
+        return text, 0, []
+    out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out, fixed, titles
 
 
 def _drop_market_wide_tables(text: str) -> tuple:
@@ -2953,9 +3025,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     )
     wenxin_block = wenxin.prompt_block(wenxin_items)
     if wenxin_items:
+        n_market = sum(1 for it in wenxin_items if it.get("verdict") == "market")
+        n_picks = sum(len(it.get("picks") or []) for it in wenxin_items)
         print(
-            f"[GEN] 文心预研：{len(wenxin_items)} 条事件、"
-            f"{sum(len(it['picks']) for it in wenxin_items)} 只个股注入提示词并优先置顶（"
+            f"[GEN] 文心预研：{len(wenxin_items)} 条事件注入提示词（影响大盘 {n_market} 条、"
+            f"刺激个股 {len(wenxin_items) - n_market} 条共 {n_picks} 只个股优先置顶；"
             + "；".join(f"{it['idx']}.{it['title'][:14]}" for it in wenxin_items[:5])
             + "）",
             flush=True,
@@ -3289,6 +3363,16 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 
     # 方向一致性：负面事件必须拆成「承压方 + 受益方」，并纠正方向标注矛盾
     text = _check_direction_consistency(text, pool)
+
+    # 文心判断为「影响大盘」的事件：强制按大盘整体模板——影响范围改为「大盘整体」并删除个股表
+    text, wx_market_fixed, wx_market_titles = _apply_wenxin_market_verdict(text, wenxin_items)
+    if wx_market_fixed:
+        print(
+            f"[GEN] 文心判断「影响大盘」的事件已按大盘整体模板处理 {wx_market_fixed} 条（改为影响范围：大盘整体并删除个股表："
+            + "；".join(wx_market_titles[:4])
+            + "）",
+            flush=True,
+        )
 
     # 影响范围含「大盘整体」或表内只有占位说明（无真实个股行）的个股表整表删除
     text, dropped_tables = _drop_market_wide_tables(text)
