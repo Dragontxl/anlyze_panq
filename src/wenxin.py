@@ -186,9 +186,8 @@ def build_question(event: dict, board_records: list = None) -> str:
         detail = detail[:600].rstrip("，。；、,; ") + "…"
     head = title if title.endswith(("。", "！", "？", "；")) else title + "。"
     body = f"{head}{detail}" if detail else head
-    hint = _recent_hint(f"{title} {detail}", board_records or [])
-    if hint:
-        body += f"（参考：该主题近几日涨停/异动个股：{hint}，请结合最新市场表现判断，不限于此列表。）"
+    # 不再把「该主题近几日涨停/异动个股」的参考名单塞进提问：名单等于提前给了候选股，
+    # 会引导文心只从名单里挑，因此提问只保留新闻标题+正文，让文心自行判断。
     tail = (
         "这是一条盘前新闻，请结合新闻内容和个股近期的市场表现（如近期涨跌幅、量能变化、是否已连板或出现异动）"
         "分析可能刺激今天哪些股票涨停。请给出股票名称和简要的关注原因。回复必须严格遵守以下格式："
