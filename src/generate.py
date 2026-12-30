@@ -1240,11 +1240,25 @@ def _grounding_universe(yd_rows: list, board_records: list) -> dict:
     return universe
 
 
+_MATCH_SRC_MIN_COV = 0.12
+_MATCH_SRC_MIN_SHARED = 6
+_MATCH_NGRAM = 4
+
+
+def _char_ngrams(text: str, n: int = _MATCH_NGRAM) -> set:
+    """去掉空白/标点后取字符 n-gram，用于「源事件原文 ↔ 纪要条目正文」的相似度匹配。"""
+    s = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (text or "").lower())
+    if len(s) < n:
+        return set()
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
 def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
                   yd_rows: list = None, board_records: list = None) -> list:
     """把 wenxin.enrich() 的报告整理成「事件 → 文心判断与个股清单」。
 
-    每项 {"idx", "title", "chunks", "verdict": "market"|"stocks", "note", "picks": [{"name","reason"}]}；
+    每项 {"idx", "title", "chunks", "verdict": "market"|"stocks", "note", "picks": [{"name","reason"}],
+    "src_ngrams": 源事件原文 4-gram 集合（无 events 数据时为 None）}；
     文心判断为「影响大盘」的事件保留条目（verdict=market、picks 为空），供提示词按大盘整体模板写；
     判断为「刺激个股」的过滤 ST 与异动公告证伪的个股。
     相关性把关（有异动原因库/板块梯队数据且能取到源事件时）：
@@ -1264,14 +1278,7 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
         if not title or _is_source_title(title):
             continue
         chunks = _title_chunks(title)
-        if e.get("verdict") == "market":
-            note = re.sub(r"\s+", " ", e.get("note") or "").strip()
-            items.append({
-                "idx": e.get("idx"), "title": title, "chunks": chunks,
-                "verdict": "market", "note": note, "picks": [],
-            })
-            continue
-        src_n = None
+        src_n, src4 = None, None
         if ground:
             idx = e.get("idx")
             src_ev = events[idx - 1] if isinstance(idx, int) and 1 <= idx <= len(events) else {}
@@ -1280,6 +1287,16 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
                  + (src_ev.get("detail") or src_ev.get("summary") or ""))[:3000]
             )
             src_n = _norm_match_text(src_text)
+            # 源事件原文的 4-gram 集合：纪要条目正文多由该事件原文改写而来，
+            # 用覆盖率匹配可比「标题片段」更准地认回对应事件（模型改写标题时也不丢）
+            src4 = _char_ngrams(src_text)
+        if e.get("verdict") == "market":
+            note = re.sub(r"\s+", " ", e.get("note") or "").strip()
+            items.append({
+                "idx": e.get("idx"), "title": title, "chunks": chunks,
+                "verdict": "market", "note": note, "picks": [], "src_ngrams": src4,
+            })
+            continue
         picks, seen = [], set()
         for p in e.get("picks") or []:
             raw_name = (p.get("name") or "").strip()
@@ -1304,6 +1321,7 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
         items.append({
             "idx": e.get("idx"), "title": title, "chunks": chunks,
             "verdict": "stocks", "note": "", "picks": picks[:config.WENXIN_MAX_ITEMS],
+            "src_ngrams": src4,
         })
     if dropped_unknown or dropped_unrelated:
         print(
@@ -1314,41 +1332,33 @@ def _wenxin_items(report: dict, denied_names: set = None, events: list = None,
     return items
 
 
-def _wenxin_for_blob(theme_blob: str, wenxin_items: list) -> list:
-    """按条目主题文本识别对应的文心预研事件，返回文心个股清单（无匹配返回空）。
+def _wenxin_scores(blob: str, items: list) -> list:
+    """计算每个文心条目与条目正文 blob 的匹配结果，返回 [(key, item)]（未达匹配条件的略过）。
 
-    命中条件：文心事件标题的某个 ≥3 字片段出现在条目主题里，或至少 2 个 2 字片段同时出现；
-    多条文心事件命中时按得分从高到低合并候选（按股票名去重）。
+    有源事件片段（src_ngrams）时：匹配度 = 源事件 4-gram 被 blob 覆盖的比例（cov），
+    要求 cov ≥ 0.12 且至少共享 6 个 4-gram（实测正确事件 cov 0.25~0.65，无关事件 <0.05）；
+    文心条目没有源事件片段时（无 events 数据）：退回标题片段匹配。
     """
-    if not wenxin_items or not theme_blob:
+    if not items or not blob:
         return []
-    tn = _norm_match_text(theme_blob)
-    scored = []
-    for order, it in enumerate(wenxin_items):
-        chunks = [_norm_match_text(c) for c in it.get("chunks") or []]
-        strong = [c for c in chunks if len(c) >= 3 and c in tn]
-        weak = {c for c in chunks if len(c) == 2 and c in tn}
-        if not strong and len(weak) < 2:
-            continue
-        score = sum(len(c) for c in strong) * 10 + len(weak) * 3
-        scored.append((score, -order, it))
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    out, seen = [], set()
-    for _, _, it in scored:
-        for p in it.get("picks") or []:
-            key = _norm_stock_name(p.get("name"))
-            if key and key not in seen:
-                seen.add(key)
-                out.append(p)
-    return out
-
-
-def _wenxin_best_item(theme_blob: str, items: list):
-    """在文心条目中找与条目主题文本最匹配的一条（命中规则同 _wenxin_for_blob），无匹配返回 None。"""
-    if not items or not theme_blob:
-        return None
-    tn = _norm_match_text(theme_blob)
-    best = None
+    out = []
+    if any(it.get("src_ngrams") for it in items):
+        t4 = _char_ngrams(blob)
+        if not t4:
+            return []
+        for order, it in enumerate(items):
+            src4 = it.get("src_ngrams") or ()
+            if len(src4) < 8:
+                continue
+            shared = len(src4 & t4)
+            if shared < _MATCH_SRC_MIN_SHARED:
+                continue
+            cov = shared / len(src4)
+            if cov < _MATCH_SRC_MIN_COV:
+                continue
+            out.append(((cov, -order), it))
+        return out
+    tn = _norm_match_text(blob)
     for order, it in enumerate(items):
         chunks = [_norm_match_text(c) for c in it.get("chunks") or []]
         strong = [c for c in chunks if len(c) >= 3 and c in tn]
@@ -1356,10 +1366,54 @@ def _wenxin_best_item(theme_blob: str, items: list):
         if not strong and len(weak) < 2:
             continue
         score = sum(len(c) for c in strong) * 10 + len(weak) * 3
-        key = (score, -order)
-        if best is None or key > best[0]:
-            best = (key, it)
-    return best[1] if best else None
+        out.append(((score, -order), it))
+    return out
+
+
+def _wenxin_best_item(blob: str, items: list):
+    """在文心条目中找与条目正文 blob 最匹配的一条，无匹配返回 None。"""
+    scored = _wenxin_scores(blob, items)
+    if not scored:
+        return None
+    return max(scored, key=lambda x: x[0])[1]
+
+
+def _wenxin_for_blob(blob: str, wenxin_items: list, limit: int = None) -> list:
+    """按条目正文识别对应的文心预研事件，返回该事件的文心个股清单（无匹配返回空）。
+
+    只取最匹配的一条，不再跨事件合并候选（避免无关事件的文心个股串入本条，如把设备更新
+    个股放进「六部门贴息」条）。需要跨条目去重时用 _wenxin_assignments()。
+    """
+    hit = _wenxin_best_item(blob, wenxin_items)
+    picks = list(hit.get("picks") or []) if hit else []
+    return picks[:limit] if limit else picks
+
+
+def _wenxin_assignments(lines: list, wenxin_items: list) -> dict:
+    """为「二、」各条目分配文心预研事件（一对一），返回 {条目起始行号: 文心条目}。
+
+    模型可能把同一政策写成两条，同一条文心事件会同时像多个条目；按匹配度从高到低分配，
+    每条文心事件只给最匹配的一个条目，其余条目回退 panq 原有方法。
+    """
+    if not wenxin_items:
+        return {}
+    cands = []
+    for lo, hi in _policy_item_spans(lines):
+        theme_blob, body_blob = _event_blobs(lines, lo, hi)
+        blob = theme_blob + "\n" + body_blob
+        for key, it in _wenxin_scores(blob, wenxin_items):
+            cands.append((key, lo, id(it), it))
+    if not cands:
+        return {}
+    cands.sort(key=lambda x: x[0], reverse=True)
+    used_span, used_item, out = set(), set(), {}
+    for _, lo, iid, it in cands:
+        if lo in used_span or iid in used_item:
+            continue
+        used_span.add(lo)
+        used_item.add(iid)
+        out[lo] = it
+    return out
 
 
 def _merge_wenxin_matches(matches: list, wx_picks: list, limit: int) -> tuple:
@@ -1415,6 +1469,7 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
     ]
     spans = _policy_item_spans(lines)
     vocab = _build_subconcept_vocab(yd_rows, board_records)
+    assign = _wenxin_assignments(lines, wenxin_items or [])
     attached = 0
     wenxin_used = 0
     for lo, hi in reversed(spans):
@@ -1422,9 +1477,8 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
         matches = _match_related_stocks(
             theme_blob, body_blob, yd_rows, board_records, limit=limit, vocab=vocab
         )
-        matches, wx_keys = _merge_wenxin_matches(
-            matches, _wenxin_for_blob(theme_blob, wenxin_items), limit
-        )
+        wx_picks = list((assign.get(lo) or {}).get("picks") or [])
+        matches, wx_keys = _merge_wenxin_matches(matches, wx_picks, limit)
         wenxin_used += len(wx_keys)
         if not matches:
             continue
@@ -1913,18 +1967,16 @@ def _apply_wenxin_market_verdict(text: str, wenxin_items: list) -> tuple:
     模型仍写成「特定板块」并给个股表时：影响范围改为「大盘整体」，删除该条下的个股表
     （股票名称为表头的 TSV 块）与「关联标的」行。返回 (新文本, 修正条数, 修正标题列表)。
     """
-    market_items = [it for it in (wenxin_items or []) if it.get("verdict") == "market"]
-    if not market_items:
+    if not any(it.get("verdict") == "market" for it in (wenxin_items or [])):
         return text, 0, []
     lines = text.splitlines()
-    spans = _policy_item_spans(lines)
-    if not spans:
+    assign = _wenxin_assignments(lines, wenxin_items)
+    if not assign:
         return text, 0, []
     drop, fixed, titles = set(), 0, []
-    for lo, hi in spans:
-        theme_blob, _ = _event_blobs(lines, lo, hi)
-        hit = _wenxin_best_item(theme_blob, market_items)
-        if hit is None:
+    for lo, hi in _policy_item_spans(lines):
+        hit = assign.get(lo)
+        if not hit or hit.get("verdict") != "market":
             continue
         changed = False
         for k in range(lo, hi):
@@ -1947,6 +1999,93 @@ def _apply_wenxin_market_verdict(text: str, wenxin_items: list) -> tuple:
         return text, 0, []
     out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
     out = re.sub(r"\n{3,}", "\n\n", out)
+    return out, fixed, titles
+
+
+def _apply_wenxin_stock_verdict(text: str, yd_rows: list, board_records: list,
+                                pool: list, wenxin_items: list, vocab: dict = None) -> tuple:
+    """文心判断为「刺激个股」且有通过把关的个股、但模型写成「大盘整体」（无个股表）的事件：
+    按刺激个股模板补一张关注逻辑个股表，并把影响范围改为「特定板块」。
+
+    与 _apply_wenxin_market_verdict 互为反向：文心判断优先于模型写法。
+    只处理没有任何个股表的条目（已有表的由 _align_tables_with_directions 用同一候选重建）。
+    返回 (新文本, 补表条数, 标题列表)。
+    """
+    if not any(it.get("verdict") == "stocks" and it.get("picks") for it in (wenxin_items or [])):
+        return text, 0, []
+    lines = text.splitlines()
+    assign = _wenxin_assignments(lines, wenxin_items)
+    if not assign:
+        return text, 0, []
+    if vocab is None:
+        vocab = _build_subconcept_vocab(yd_rows, board_records)
+    strong_names = {
+        _norm_stock_name(p.get("stock_name"))
+        for p in (pool or [])
+        if p.get("pool_type") in ("strong-entity", "strong-loc") and p.get("stock_name")
+    }
+    recent_board = _recent_board_by_name(board_records)
+    fixed, titles = 0, []
+    for lo, hi in reversed(_policy_item_spans(lines)):
+        hit = assign.get(lo)
+        if not hit or hit.get("verdict") != "stocks" or not hit.get("picks"):
+            continue
+        if any(
+            "\t" in lines[ts] and lines[ts].strip().startswith("股票名称")
+            for ts, _te in _tables_in(lines, lo, hi)
+        ):
+            continue
+        theme_blob, body_blob = _event_blobs(lines, lo, hi)
+        matches = _match_related_stocks(
+            theme_blob, body_blob, yd_rows, board_records,
+            limit=_ALIGN_TABLE_MAX_ROWS, vocab=vocab,
+        )
+        matches, wx_keys = _merge_wenxin_matches(
+            matches, list(hit.get("picks") or []), _ALIGN_TABLE_MAX_ROWS
+        )
+        rows, seen = [], set()
+        for m in matches:
+            name = (m.get("stock_name") or "").strip()
+            key = _norm_stock_name(name)
+            if not name or not key or key in seen or _is_st_stock(name):
+                continue
+            rec = recent_board.get(key)
+            if rec is not None:
+                perf = _fmt_recent_perf(rec)
+            elif key in strong_names:
+                perf = "强关联"
+            elif key in wx_keys:
+                perf = ""
+            else:
+                perf = "异动关联"
+            logic = _direction_display_logic(m) or m.get("match") or "异动关联"
+            rows.append((name, perf, logic))
+            seen.add(key)
+            if len(rows) >= _ALIGN_TABLE_MAX_ROWS:
+                break
+        if not rows:
+            continue
+        # 影响范围改为「特定板块」；行内没有影响范围时补在影响指数行末尾
+        scope_idx = next((k for k in range(lo, hi) if "影响范围" in lines[k]), None)
+        if scope_idx is None:
+            scope_idx = next((k for k in range(lo, hi) if "影响指数" in lines[k]), None)
+            if scope_idx is None:
+                continue
+            s = lines[scope_idx].rstrip()
+            star = "**" if s.endswith("**") else ""
+            core = s[:-2].rstrip() if star else s
+            lines[scope_idx] = f"{core} | 影响范围：特定板块{star}"
+        elif "特定板块" not in lines[scope_idx]:
+            lines[scope_idx] = re.sub(
+                r"(影响范围[：:]\s*\**\s*)[^|*\n]+", r"\1特定板块", lines[scope_idx]
+            )
+        block = ["股票名称\t近期表现\t关注逻辑"] + [f"{n}\t{p}\t{l}" for n, p, l in rows] + [""]
+        lines[scope_idx + 1:scope_idx + 1] = block
+        fixed += 1
+        titles.append(re.sub(r"^\d+[.、]\s*", "", lines[lo].strip())[:28])
+    if not fixed:
+        return text, 0, []
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
     return out, fixed, titles
 
 
@@ -2137,6 +2276,7 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
         if p.get("pool_type") in ("strong-entity", "strong-loc") and p.get("stock_name")
     }
     recent_board = _recent_board_by_name(board_records)
+    assign = _wenxin_assignments(lines, wenxin_items or [])
     removed_rows = added_rows = dropped_tables = fixed_events = 0
 
     for lo, hi in reversed(_policy_item_spans(lines)):
@@ -2159,8 +2299,9 @@ def _align_tables_with_directions(text: str, yd_rows: list, board_records: list,
             theme_blob, body_blob, yd_rows, board_records,
             limit=_ALIGN_TABLE_MAX_ROWS, vocab=vocab,
         )
+        wx_picks = list((assign.get(lo) or {}).get("picks") or [])
         matches, wx_keys = _merge_wenxin_matches(
-            matches, _wenxin_for_blob(theme_blob, wenxin_items), _ALIGN_TABLE_MAX_ROWS
+            matches, wx_picks, _ALIGN_TABLE_MAX_ROWS
         )
         if not matches:
             continue
@@ -2477,7 +2618,9 @@ def _title_chunks(title: str) -> list:
             if len(seg) < 2:
                 continue
             cand = [seg]
-            if len(seg) >= 6:
+            # 长片段补 3-gram：长片段降到 5 字（如「国会听证会」→「听证会」），
+            # 避免模型改写标题后（如「美国众议院AI安全听证会」）无法命中原事件
+            if len(seg) >= 5:
                 cand.extend(seg[i:i + 3] for i in range(len(seg) - 2))
             for c in cand:
                 if c not in seen:
@@ -3354,6 +3497,18 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text, attached = _attach_related_symbols(
         text, yd_effective, board_effective, wenxin_items=wenxin_items
     )
+
+    # 文心判断为「刺激个股」且有可用个股、但模型写成「大盘整体」的事件：补关注逻辑个股表并改影响范围
+    text, wx_stock_fixed, wx_stock_titles = _apply_wenxin_stock_verdict(
+        text, yd_effective, board_effective, pool, wenxin_items
+    )
+    if wx_stock_fixed:
+        print(
+            f"[GEN] 文心判断「刺激个股」的事件已按个股模板补表 {wx_stock_fixed} 条（影响范围改为特定板块："
+            + "；".join(wx_stock_titles[:4])
+            + "）",
+            flush=True,
+        )
 
     # 表格方向兜底：事件有子概念方向匹配时，删除同大概念但方向不符的行并补入同方向候选；
     # 有文心预研结果的事件，文心个股优先置顶，其余名额由同源候选补齐
