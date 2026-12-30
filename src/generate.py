@@ -297,7 +297,10 @@ def _template_leaks(text: str, template: str) -> list:
 
 
 def _norm_stock_name(name: str) -> str:
-    return re.sub(r"[\s\u3000]+", "", (name or "").replace("Ａ", "A").replace("＊", "*"))
+    # 去掉空白与竞价一字涨停标记「#」（板块梯队源表「爱丽家居#」与「爱丽家居」是同一只股票）
+    s = (name or "").replace("Ａ", "A").replace("＊", "*")
+    s = s.replace("#", "").replace("＃", "")
+    return re.sub(r"[\s\u3000]+", "", s)
 
 
 def _is_st_stock(name: str) -> bool:
@@ -940,6 +943,8 @@ def _match_related_stocks(theme_blob: str, body_blob: str, yd_rows: list, board_
              dir_key="", dir_term="", dir_kind=""):
         if not name or _is_st_stock(name):
             return
+        # 展示名同样去掉竞价一字涨停标记「#」，与归一化 key 保持一致
+        name = (name or "").replace("#", "").replace("＃", "").strip()
         key = _norm_stock_name(name)
         cur = best.get(key)
         cand_key = (score, bool(dir_key), source == "板块梯队", date, tier)
@@ -2202,6 +2207,57 @@ def _drop_st_rows(text: str) -> tuple:
         return text, 0
     out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
     return re.sub(r"\n{3,}", "\n\n", out), dropped
+
+
+def _dedupe_stock_table_rows(text: str) -> tuple:
+    """兜底合并个股表：首列股票名去掉竞价一字涨停标记「#」（「爱丽家居#」=「爱丽家居」），
+    同一只股票只保留信息最新的一行（按「近期表现」里的日期取最大，无日期者让位），
+    避免同一张表出现两行同一只股票。返回 (新文本, 合并/清理的行数)。
+    """
+    lines = text.splitlines()
+    drop, fixed, changed, i, n = set(), 0, False, 0, len(lines)
+
+    def _date_key(perf: str) -> str:
+        m = re.search(r"[（(](\d{1,2})/(\d{1,2})[）)]", perf or "")
+        return f"{int(m.group(1)):02d}{int(m.group(2)):02d}" if m else ""
+
+    while i < n:
+        if "\t" in lines[i] and lines[i].strip() and not lines[i].strip().startswith("|"):
+            j = i + 1
+            while j < n and "\t" in lines[j] and lines[j].strip():
+                j += 1
+            head = "\t".join(lines[i].split("\t")[:2])
+            if any(k in head for k in ("股票名称", "关注逻辑", "风险敞口", "替代逻辑")):
+                groups = {}
+                for k in range(i + 1, j):
+                    cols = lines[k].split("\t")
+                    raw = cols[0]
+                    name = raw.replace("#", "").replace("＃", "").strip()
+                    if not name:
+                        continue
+                    key = _norm_stock_name(name)
+                    if not key:
+                        continue
+                    perf = cols[1].strip() if len(cols) > 1 else ""
+                    groups.setdefault(key, []).append((k, name, (_date_key(perf), bool(perf))))
+                for g in groups.values():
+                    keep = max(g, key=lambda x: x[2])  # 同分取表格中靠前的一行
+                    for k, _name, _rk in g:
+                        if k != keep[0]:
+                            drop.add(k)
+                            fixed += 1
+                    cols = lines[keep[0]].split("\t")
+                    if cols[0] != keep[1]:
+                        cols[0] = keep[1]
+                        lines[keep[0]] = "\t".join(cols)
+                        changed = True
+            i = j
+            continue
+        i += 1
+    if not fixed and not changed:
+        return text, 0
+    out = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    return re.sub(r"\n{3,}", "\n\n", out), fixed
 
 
 def _tidy_logic_columns(text: str) -> tuple:
@@ -3579,6 +3635,11 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
     text, st_rows = _drop_st_rows(text)
     if st_rows:
         print(f"[GEN] 已剔除 ST 股表格行 {st_rows} 行", flush=True)
+
+    # 兜底：个股表股票名去掉竞价一字涨停标记「#」，同名股票只保留最新一行
+    text, hash_merged = _dedupe_stock_table_rows(text)
+    if hash_merged:
+        print(f"[GEN] 已合并带#/重复个股行 {hash_merged} 行", flush=True)
 
     # 清空「近期表现」列里的「文心关注」（无梯队记录留空）
     text, _ = _clear_wenxin_perf(text)

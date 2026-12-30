@@ -71,7 +71,10 @@ def _parse_xlsx(path: str, fallback_date: str) -> list:
         if m:
             tier = m.group(1)
             tier_count = int(m.group(2)) if m.group(2) else None
+        # 源表个股名后缀「#」表示竞价一字涨停（如「爱丽家居#」），与不带「#」是同一只股票；
+        # 一字板强度由 limit_up_time == 09:25 判断，这里去掉标记，后续按名称/代码合并去重。
         name = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
+        name = name.replace("#", "").replace("＃", "").strip()
         limit_up_time = str(r[3]).strip() if len(r) > 3 and r[3] is not None else ""
         cap = str(r[4]).strip() if len(r) > 4 and r[4] is not None else ""
         reason = str(r[5]).strip() if len(r) > 5 and r[5] is not None else ""
