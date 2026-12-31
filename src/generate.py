@@ -1546,33 +1546,24 @@ def _attach_related_symbols(text: str, yd_rows: list, board_records: list,
     return "\n".join(lines), attached
 
 
-def _ensure_asia_section(text: str, market_text: str) -> str:
-    """第四段缺少日韩行情时，用真实行情数据自动补一条。"""
-    if not market_text:
-        return text
-    sec4 = _section(text, "四、", "五、") or ""
-    if "日经" in sec4 and ("韩国" in sec4 or "KOSPI" in sec4):
-        return text
-    lines = market_text.splitlines()
-    try:
-        i = next(idx for idx, l in enumerate(lines) if "亚太市场今日开盘" in l)
-    except StopIteration:
-        return text
-    asia = [l.strip()[2:].strip() for l in lines[i + 1:] if l.strip().startswith("- ")]
-    if not asia:
-        return text
+def _market_block_items(lines: list, idx: int) -> list:
+    """取行情数据块中某个标题（如「亚太市场今日开盘（实时）」）下面的 "- " 列表项，
+    遇到空行后的下一个标题或非列表行即停止，避免把休市/其它区块的行混进来。"""
+    items = []
+    for l in lines[idx + 1:]:
+        s = l.strip()
+        if not s:
+            if items:
+                break
+            continue
+        if not s.startswith("- "):
+            break
+        items.append(s[2:].strip())
+    return items
 
-    heads = [l for l in asia if "涨跌幅" in l]
-    title_parts = []
-    for h in heads:
-        name = h.split("：")[0]
-        m = re.search(r"涨跌幅([+-]?\d+\.\d+)%", h)
-        if m:
-            title_parts.append(f"{name}{'涨' if float(m.group(1)) >= 0 else '跌'}{abs(float(m.group(1))):.2f}%")
-    if not title_parts:
-        return text
-    body = "；".join(h.replace("涨跌幅", "涨跌幅") for h in heads)
 
+def _append_section4_item(text: str, title: str, body: str) -> str:
+    """在「四、」段末尾追加一条编号条目（自动续编号）。"""
     block = text.splitlines()
     start = next((idx for idx, l in enumerate(block) if l.strip().startswith("四、")), None)
     if start is None:
@@ -1584,10 +1575,67 @@ def _ensure_asia_section(text: str, market_text: str) -> str:
     insert_at = end
     while insert_at > start and not block[insert_at - 1].strip():
         insert_at -= 1
-    new_lines = [f"{num}. 日韩股市：{'、'.join(title_parts)}", body, ""]
-    block[insert_at:insert_at] = new_lines
-    print("[GEN][WARN] 模型漏写日韩股市，已用实时行情补入第四段")
+    new_block = [f"{num}. {title}", body]
+    if insert_at >= len(block) or block[insert_at].strip():
+        new_block.append("")
+    block[insert_at:insert_at] = new_block
     return "\n".join(block)
+
+
+def _ensure_asia_section(text: str, market_text: str) -> str:
+    """第四段缺少日韩行情时，用真实行情数据自动补一条。
+
+    - 有今日开盘后实时行情（「亚太市场今日开盘（实时）」区块）→ 补「日韩股市：日经…、韩国…」；
+    - 日韩当日休市或尚未开盘（数据块只有「日韩股市今日休市…/尚未开盘…」区块）→ 补
+      「日韩股市：今日休市/尚未开盘」，只引用上一交易日收盘数据，绝不把昨日收盘写成今日开盘。
+    """
+    if not market_text:
+        return text
+    sec4 = _section(text, "四、", "五、") or ""
+    has_live = "日经" in sec4 and ("韩国" in sec4 or "KOSPI" in sec4)
+    lines = market_text.splitlines()
+
+    live_idx = next((idx for idx, l in enumerate(lines) if "亚太市场今日开盘" in l), None)
+    if live_idx is not None and not has_live:
+        asia = [
+            it for it in _market_block_items(lines, live_idx)
+            if "休市" not in it and "尚未开盘" not in it
+        ]
+        heads = [l for l in asia if "涨跌幅" in l]
+        title_parts = []
+        for h in heads:
+            name = h.split("：")[0]
+            m = re.search(r"涨跌幅([+-]?\d+\.\d+)%", h)
+            if m:
+                title_parts.append(f"{name}{'涨' if float(m.group(1)) >= 0 else '跌'}{abs(float(m.group(1))):.2f}%")
+        if title_parts:
+            print("[GEN][WARN] 模型漏写日韩股市，已用实时行情补入第四段")
+            return _append_section4_item(text, f"日韩股市：{'、'.join(title_parts)}", "；".join(heads))
+
+    # 休市/尚未开盘兜底：第四段完全没提休市时补一条（只写休市事实 + 上一交易日收盘）
+    if "休市" not in sec4 and "尚未开盘" not in sec4:
+        halt_idx = next(
+            (
+                idx for idx, l in enumerate(lines)
+                if l.strip().startswith("日韩股市今日休市") or l.strip().startswith("日韩股市尚未开盘")
+            ),
+            None,
+        )
+        if halt_idx is not None:
+            items = _market_block_items(lines, halt_idx)
+            if items:
+                closed = lines[halt_idx].strip().startswith("日韩股市今日休市")
+                print(
+                    f"[GEN][WARN] 模型漏写日韩股市{'休市' if closed else '尚未开盘'}，"
+                    "已用行情数据补入第四段（仅上一交易日收盘，不写成今日开盘）",
+                    flush=True,
+                )
+                return _append_section4_item(
+                    text,
+                    "日韩股市：今日休市" if closed else "日韩股市：尚未开盘",
+                    "；".join(items) + "。",
+                )
+    return text
 
 
 def _ensure_us_section(text: str, market_text: str, raw_text: str = "") -> str:
@@ -3340,7 +3388,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 「大势与宏观」只写 A 股：上一交易日 A 股指数收盘/成交/情绪、资金面（逆回购、汇率、两融等）、宏观判断与思路。
 - 「大势与宏观」第一段必须描述上一交易日行情：主要指数收盘点位、涨跌幅、两市成交额/市场情绪，数字只能取自下方「上一交易日市场数据」；该数据缺失时只写宏观判断，严禁编造点位或使用记忆中的数字。
 - 隔夜美股、欧股、日韩/亚太指数等海外整体行情只在「四、国际市场与商品」成条，严禁在「一、大势与宏观」再写一段（不得出现「隔夜美股三大指数…」「亚太市场今日开盘：日经225…」这类段落）；「宏观判断」「思路」可一句带过海外变动作为逻辑依据（如「隔夜费城半导体跌1.94%，存储链承压」），但不得复述海外指数点位与涨跌幅汇总。
-- 「国际市场与商品」必须写入日韩股市今日开盘情况（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；无该数据时才可省略。
+- 「国际市场与商品」必须写入日韩股市今日行情（日经225、韩国KOSPI 的涨跌与开盘/现价），数据取自下方「上一交易日市场数据」，即使新闻未提及也不得省略；若下方数据标注「日韩股市今日休市」或「日韩股市尚未开盘」，则必须如实写成「日韩股市：今日休市」（或「日韩股市：尚未开盘」，可注明最新行情为上一交易日收盘），严禁把上一交易日收盘数据写成今日开盘或今日走势；无该数据时才可省略。
 - 「国际市场与商品」必须写入隔夜美股三大指数（道指/纳指/标普500）收盘涨跌幅，数据取自下方「上一交易日市场数据」的「隔夜美股」区块，即使去重新闻未出现也不得省略；无该数据时才可省略。
 - 第四段严禁写「海外主要股指暂无显著异动」「相关品种价格保持平稳」这类无数据支撑的断言：没有对应品种数据就只写有数据的品种，全无数据则整段省略。
 
@@ -3373,7 +3421,7 @@ def run(events: list, board_records: list, date8: str, out_dir: str,
 - 影响指数校准：涉及全球 AI/半导体龙头、主要指数级别波动的重大变化，不得因 A 股无直接标的而降级为「中性」；若板块梯队/个股关联池中存在算力、PCB、液冷、光模块、服务器等产业链映射，按「重大利好/重大利空」评估。
 - 事件性质决定方向（硬约束，不得用主观理由改判）：人事变动（辞职/辞任/免职/被查/失联）、立案调查、处罚、诉讼、账户冻结、减持、业绩下滑/亏损/终止、事故/召回、退市 → 影响指数只能取「一般利空」「重大利空」或「中性」；此类事件严禁标注「利好」，也不得用「属正常治理安排」「影响有限」「不改基本面」等理由改判。
 - 影响范围：大盘整体 / 特定板块 / 单一个股。对特定板块利好时，仅结合「板块梯队数据」、「产业链映射候选」与「文心预研结果」（如有）给出板块中容易大涨（尤其涨停）的个股；若均无相关个股，则不列个股（严禁自行补充或联网检索）。事件存在明确子概念方向时，优先选板块梯队中 direction_match=true 且方向一致的个股，不得只按连板高度罗列同大概念下方向不符的个股。对特定板块利空时，按下方「负面事件的三方映射」处理。
-- 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略。
+- 亚洲其他市场强制写入：若新闻中包含日本股市、韩国股市等亚洲其他市场（尤其开盘表现、涨跌、重要异动），必须写入「国际市场与商品」部分，不得省略；若当日数据标注日韩休市或尚未开盘，则写明休市，不得把历史收盘行情当作当日开盘表现。
 - 美股强制写入：若当日新闻出现美股三大指数、费城半导体指数或龙头科技股的涨跌幅，必须写入「国际市场与商品」的美股条目；该类数据与该事件在「重大产业与政策」中是否已提及无关。
 - 判断可溯源：「重大产业与政策」每条开篇的「X受高度关注/倍受关注」等定性判断，必须由该条新闻全文直接支撑；新闻中未出现、或不能谨慎推出的概念，禁止写入该条判断。多条概念并存时，按新闻原文的强调顺序与篇幅标注重点，严禁因个股关联池或板块梯队中存在某概念就抬高其关注度。
 - 昨日调整数据约束：「昨日调整明显方向」「风险提示」中涉及个股跌幅/跌停/涨停/连板的描述，只能引用「昨日个股异动」中的跌停/触及跌停记录，或当日新闻中明确出现的内容。若「昨日个股异动」为"（无跌停记录）"且当日新闻也未提及相关调整，则该板块的风险提示改为「短线情绪需观察板块内分化」或直接省略，禁止凭空编造个股涨跌。
